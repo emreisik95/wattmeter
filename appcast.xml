@@ -5,6 +5,19 @@
         <link>https://github.com/emreisik95/wattmeter</link>
         <description>Wattmeter auto-update feed</description>
         <item>
+            <title>Wattmeter 0.3.0</title>
+            <pubDate>Mon, 21 Dec 2026 09:43:37 +0300</pubDate>
+            <sparkle:version>10</sparkle:version>
+            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<p>See <a href="https://github.com/emreisik95/wattmeter/releases/tag/v0.3.0">release notes</a>.</p>]]></description>
+            <enclosure
+                url="https://github.com/emreisik95/wattmeter/releases/download/v0.3.0/Wattmeter.dmg"
+                sparkle:edSignature="whP3x8WCc7oUjiimPVKv09rnJOQDajlad+O0MI+hvKtnEL0FGHX7d5Y/ace6Gwk83PNSA+kp1z/53IxR73wGDA=="
+                length="2840182"
+                type="application/octet-stream" />
+        </item>
+        <item>
             <title>Wattmeter 0.2.5</title>
             <pubDate>Wed, 10 Jun 2026 12:03:17 +0300</pubDate>
             <sparkle:version>9</sparkle:version>
