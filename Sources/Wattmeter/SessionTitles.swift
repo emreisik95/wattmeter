@@ -5,42 +5,25 @@ import Foundation
 /// `<claudeDir>/projects/<project>/`. Results (including misses) are cached
 /// for the app's lifetime — titles don't change once a session has begun.
 enum SessionTitles {
-    private static var cache: [String: String] = [:]
+    private static var cache: [URL: String] = [:]
+    private static var files: [URL: [String: URL]] = [:]
     private static let lock = NSLock()
 
-    private static let userMarker: [UInt8] = Array("\"type\":\"user\"".utf8)
-
-    /// Blocking — call off the main thread. Returns nil when no usable
-    /// user prompt is found.
-    static func resolve(sessionId: String, claudeDir: URL) -> String? {
-        guard !sessionId.isEmpty else { return nil }
-        lock.lock()
-        if let hit = cache[sessionId] {
-            lock.unlock()
-            return hit.isEmpty ? nil : hit
+    static func index(_ urls: [URL], in directory: URL) {
+        let index = Dictionary(urls.map { ($0.deletingPathExtension().lastPathComponent, $0) },
+                               uniquingKeysWith: { first, _ in first })
+        lock.withLock {
+            files[directory] = index
+            cache = cache.filter { index[$0.key.deletingPathExtension().lastPathComponent] == $0.key }
         }
-        lock.unlock()
-
-        let title = scan(sessionId: sessionId, claudeDir: claudeDir) ?? ""
-        lock.lock()
-        cache[sessionId] = title
-        lock.unlock()
-        return title.isEmpty ? nil : title
     }
 
-    private static func scan(sessionId: String, claudeDir: URL) -> String? {
-        let projects = claudeDir.appendingPathComponent("projects")
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(
-            at: projects,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-        let fileName = "\(sessionId).jsonl"
-        for case let url as URL in enumerator where url.lastPathComponent == fileName {
-            return firstUserText(in: url)
-        }
-        return nil
+    static func resolve(sessionId: String, claudeDir: URL) -> String? {
+        guard let url = lock.withLock({ files[claudeDir]?[sessionId] }) else { return nil }
+        if let hit = lock.withLock({ cache[url] }) { return hit }
+        let title = firstUserText(in: url)
+        lock.withLock { cache[url] = title }
+        return title
     }
 
     private static func firstUserText(in url: URL) -> String? {
@@ -50,7 +33,6 @@ enum SessionTitles {
         let data = handle.readData(ofLength: 256 * 1024)
         let decoder = JSONDecoder()
         for chunk in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-            guard chunk.containsBytes(userMarker) else { continue }
             guard let line = try? decoder.decode(UserLine.self, from: Data(chunk)),
                   line.type == "user",
                   let text = line.message?.plainText else { continue }

@@ -8,6 +8,7 @@ enum Aggregator {
         var cacheWriteTokens: Int = 0
         var cacheReadTokens: Int = 0
         var entryCount: Int = 0
+        var unpricedCount: Int = 0
         /// What cache reads would have cost as fresh input minus what they
         /// actually cost — i.e. money saved by prompt caching.
         var cacheSavings: Double = 0
@@ -37,6 +38,7 @@ enum Aggregator {
 
     static func summary(_ entries: [UsageEntry]) -> Summary {
         var s = Summary()
+        var prices: [String: ModelPricing] = [:]
         for e in entries {
             s.cost += e.cost
             s.inputTokens += e.inputTokens
@@ -44,9 +46,12 @@ enum Aggregator {
             s.cacheWriteTokens += e.cacheWrite5m + e.cacheWrite1h
             s.cacheReadTokens += e.cacheRead
             s.entryCount += 1
+            if e.cost == 0 && e.totalTokens > 0 { s.unpricedCount += 1 }
             if e.cacheRead > 0 {
-                let p = Pricing.price(for: e.model)
-                s.cacheSavings += Double(e.cacheRead) * (p.inputPerMTok - p.cacheReadPerMTok) / 1_000_000
+                let p = prices[e.model] ?? Pricing.price(for: e.model)
+                prices[e.model] = p
+                let rates = p.rates(promptTokens: e.inputTokens + e.cacheWrite5m + e.cacheWrite1h + e.cacheRead)
+                s.cacheSavings += Double(e.cacheRead) * (rates.inputPerMTok - rates.cacheReadPerMTok) / 1_000_000
             }
         }
         return s
@@ -82,15 +87,7 @@ enum Aggregator {
     /// Hypothetical total cost if every entry's token mix were billed at the
     /// given model pricing. Powers the what-if comparison card.
     static func whatIfCost(_ entries: [UsageEntry], pricing p: ModelPricing) -> Double {
-        var total = 0.0
-        for e in entries {
-            total += (Double(e.inputTokens) * p.inputPerMTok
-                    + Double(e.outputTokens) * p.outputPerMTok
-                    + Double(e.cacheWrite5m) * p.cacheWrite5mPerMTok
-                    + Double(e.cacheWrite1h) * p.cacheWrite1hPerMTok
-                    + Double(e.cacheRead) * p.cacheReadPerMTok) / 1_000_000
-        }
-        return total
+        entries.reduce(0) { $0 + Pricing.cost(entry: $1, pricing: p) }
     }
 
     static func filter(_ entries: [UsageEntry], range: DateInterval) -> [UsageEntry] {

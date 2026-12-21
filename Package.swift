@@ -14,7 +14,7 @@ let package = Package(
             dependencies: ["Sparkle"],
             path: "Sources/Wattmeter",
             resources: [
-                .copy("Resources/pricing.json")
+                .copy("Resources/pricing.json"), .copy("Resources/log_tool.sh")
             ],
             swiftSettings: [
                 .unsafeFlags(["-Osize", "-wmo"], .when(configuration: .release))

@@ -31,3 +31,4 @@ vendor/sparkle/INSTALL
 vendor/sparkle/bin/old_dsa_scripts/
 vendor/sparkle/bin/BinaryDelta
 vendor/sparkle/bin/generate_appcast
+Wattmeter.app/Contents/Resources/log_tool.sh

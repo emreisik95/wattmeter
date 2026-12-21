@@ -26,14 +26,14 @@ final class CodexProviderTests: XCTestCase {
         XCTAssertEqual(first.model, "claude-sonnet-4-5")
         XCTAssertEqual(first.sessionId, "019d2fce-81a8-76e1-b472-c7df4a731339")
         XCTAssertEqual(first.project, "demo")
-        XCTAssertEqual(first.inputTokens, 20547)
+        XCTAssertEqual(first.inputTokens, 20547 - 3456)
+        XCTAssertEqual(first.totalTokens, 20886)
         XCTAssertEqual(first.outputTokens, 339)
         XCTAssertEqual(first.cacheRead, 3456)
         XCTAssertEqual(first.cacheWrite5m, 0)
         XCTAssertEqual(first.cacheWrite1h, 0)
         // sonnet pricing: 3/M input + 15/M output + 0.3/M cache_read
-        // = 20547*3e-6 + 339*15e-6 + 3456*0.3e-6 ≈ 0.0681...
-        XCTAssertGreaterThan(first.cost, 0)
+        XCTAssertEqual(first.cost, (17091 * 3.0 + 339 * 15.0 + 3456 * 0.3) / 1e6, accuracy: 1e-10)
         XCTAssertEqual(first.providerOrClaude, "codex")
     }
 

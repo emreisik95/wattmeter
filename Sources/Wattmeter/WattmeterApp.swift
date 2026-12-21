@@ -8,12 +8,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = UsageStore()
     let limits = LimitsConfig()
     let settings = AppSettings()
-    let budgetEvaluator = BudgetEvaluator()
+    let budgetEvaluator = BudgetEvaluator(notify: { NotificationManager.shared.notify($0) })
     let toolUsageStore = ToolUsageStore()
     let profileManager = ProfileManager.shared
     let serviceStatusMonitor = ServiceStatusMonitor()
     let pricingMonitor = PricingMonitor()
-    let budgetStore = BudgetStore()
+    func applicationWillTerminate(_ notification: Notification) {
+        budgetEvaluator.deactivate()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { statusController?.openPopover() }
+        return false
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         URLSchemeHandler.register(actions: [
@@ -43,13 +50,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = UpdaterBridge.shared
 
         profileManager.bootstrap()
-        budgetEvaluator.setBudgets(budgetStore.budgets)
+        store.budgetEvaluator = budgetEvaluator
+        store.refreshInterval = { [weak self] in TimeInterval(self?.settings.refreshIntervalSec ?? 60) }
         serviceStatusMonitor.bind(to: ServiceStatusMonitor.defaultEngine)
         pricingMonitor.bind(to: PricingMonitor.defaultEngine)
-        serviceStatusMonitor.start()
-        Task { @MainActor in
-            await pricingMonitor.refresh()
-        }
+        if settings.monitorStatus { serviceStatusMonitor.start() }
+        if settings.monitorPricing { pricingMonitor.engine?.start() }
 
         statusController = StatusBarController(
             store: store,
@@ -74,7 +80,11 @@ struct WattmeterApp: App {
 
     var body: some Scene {
         Settings {
-            EmptyView()
+            IntegrationSettingsView()
+                .environmentObject(delegate.limits)
+                .environmentObject(delegate.settings)
+                .environmentObject(delegate.profileManager)
+                .tint(Theme.accent)
         }
     }
 }

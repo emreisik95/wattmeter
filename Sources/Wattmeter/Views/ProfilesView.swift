@@ -192,7 +192,7 @@ private struct ProfileEditor: View {
                         .monospaced()
                     Button("Choose…") { pickFolder() }
                 }
-                Text("Wattmeter reads JSONL transcripts from `<dir>/projects/**/*.jsonl`.")
+                Text(validDirectory ? "Wattmeter reads the projects folder here. Only the default profile includes Codex." : "Choose an existing Claude data directory.")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
             HStack {
@@ -201,11 +201,18 @@ private struct ProfileEditor: View {
                 Button(initial == nil ? "Create" : "Save") { commit() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty || !validDirectory)
             }
         }
         .padding(20)
         .frame(width: 480)
+    }
+
+    private var validDirectory: Bool {
+        let path = (pathString as NSString).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        return path.hasPrefix("/") && FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            && isDirectory.boolValue && URL(fileURLWithPath: path).standardizedFileURL.path != CodexProvider.defaultSessionsDir.path
     }
 
     private func pickFolder() {

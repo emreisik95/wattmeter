@@ -32,9 +32,15 @@ final class ToolUsageStore: ObservableObject {
         return dir.appendingPathComponent("tool_usage.json")
     }()
 
-    func refresh() async {}
+    func refresh() async { await refreshFromLog() }
 
-    func _setForTesting(perTool: [String: ToolStat], perFile: [String: ToolStat]) {
+    func clear() {
+        perTool = [:]
+        perFile = [:]
+        lastRefresh = nil
+    }
+
+    func setStats(perTool: [String: ToolStat], perFile: [String: ToolStat]) {
         self.perTool = perTool
         self.perFile = perFile
     }
@@ -44,6 +50,14 @@ final class ToolUsageStore: ObservableObject {
 
 enum BudgetWindow: String, Codable, Hashable, CaseIterable {
     case daily, weekly, session
+
+    var title: String {
+        switch self {
+        case .daily: return "Daily"
+        case .weekly: return "Weekly"
+        case .session: return "Last 5 hours"
+        }
+    }
 }
 
 struct Budget: Codable, Identifiable, Hashable {
@@ -53,18 +67,23 @@ struct Budget: Codable, Identifiable, Hashable {
     var window: BudgetWindow
     var hardCap: Bool
     var webhookKeychainRef: String?
+    var project: String?
+    var model: String?
 
-    init(id: UUID = UUID(), label: String, amountUSD: Double, window: BudgetWindow, hardCap: Bool = false, webhookKeychainRef: String? = nil) {
+    init(id: UUID = UUID(), label: String, amountUSD: Double, window: BudgetWindow, hardCap: Bool = false,
+         webhookKeychainRef: String? = nil, project: String? = nil, model: String? = nil) {
         self.id = id
         self.label = label
         self.amountUSD = amountUSD
         self.window = window
         self.hardCap = hardCap
         self.webhookKeychainRef = webhookKeychainRef
+        self.project = project
+        self.model = model
     }
 }
 
-struct BudgetEvent: Identifiable, Hashable {
+struct BudgetEvent: Identifiable, Hashable, Codable {
     enum Kind: String, Codable, Hashable { case crossed50, crossed75, crossed90, exceeded, anomaly }
     let id: UUID
     let budgetId: UUID?
@@ -80,21 +99,6 @@ struct BudgetEvent: Identifiable, Hashable {
         self.kind = kind
         self.timestamp = timestamp
         self.note = note
-    }
-}
-
-@MainActor
-final class BudgetEvaluator: ObservableObject {
-    @Published var lastEvents: [BudgetEvent] = []
-    @Published var budgets: [Budget] = []
-
-    func setBudgets(_ b: [Budget]) { budgets = b }
-
-    func evaluate(_ entries: [UsageEntry], limits: LimitsConfig) async {}
-
-    func push(_ event: BudgetEvent) {
-        lastEvents.append(event)
-        if lastEvents.count > 200 { lastEvents.removeFirst(lastEvents.count - 200) }
     }
 }
 

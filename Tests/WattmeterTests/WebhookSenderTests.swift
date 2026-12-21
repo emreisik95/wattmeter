@@ -7,8 +7,10 @@ final class WebhookSenderTests: XCTestCase {
         var capturedURL: URL?
         var capturedBody: Data?
         var statusCode: Int = 200
+        var calls = 0
 
         func post(url: URL, body: Data) async throws -> (Data, URLResponse) {
+            calls += 1
             self.capturedURL = url
             self.capturedBody = body
             let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
@@ -16,13 +18,13 @@ final class WebhookSenderTests: XCTestCase {
         }
     }
 
-    func test_redact_masks_path_after_first_segment() {
+    func test_redact_masks_entire_path() {
         let raw = "https://hooks.slack.com/services/T123/B456/SECRETTOKEN"
         let red = WebhookRedaction.redact(raw)
         XCTAssertFalse(red.contains("B456"))
         XCTAssertFalse(red.contains("SECRETTOKEN"))
         XCTAssertTrue(red.contains("hooks.slack.com"))
-        XCTAssertTrue(red.contains("/services"))
+        XCTAssertFalse(red.contains("/services"))
     }
 
     func test_redact_invalid_url_returns_placeholder() {
@@ -67,5 +69,19 @@ final class WebhookSenderTests: XCTestCase {
         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         XCTAssertNotNil(obj?["text"])
         XCTAssertNotNil(obj?["attachments"])
+    }
+    func testDiscordUsesContentAndDisablesMentions() async throws {
+        let client = MockClient()
+        try await WebhookSender(client: client).send(.init(text: "@everyone"), to: "https://discord.com/api/webhooks/1/test")
+        let object = try JSONSerialization.jsonObject(with: XCTUnwrap(client.capturedBody)) as? [String: Any]
+        XCTAssertEqual(object?["content"] as? String, "@everyone")
+        XCTAssertNotNil(object?["allowed_mentions"])
+        XCTAssertNil(object?["text"])
+    }
+
+    func testRejectsUnusableEndpoints() {
+        for url in ["http://example.com", "abc", "https://user:password@example.com", "https://example.com/a b", "file:///tmp/test"] {
+            XCTAssertNil(WebhookSender.endpoint(url))
+        }
     }
 }

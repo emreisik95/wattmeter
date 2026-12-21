@@ -2,14 +2,7 @@ import Foundation
 
 /// Atomic writer for the widget snapshot JSON.
 ///
-/// v0.2.0 ships only the writer; the actual WidgetKit `.appex` arrives in
-/// v0.2.1 and will dual-read from an App Group container AND this path for
-/// compatibility. Path:
-///   ~/Library/Application Support/Wattmeter/widget_snapshot.json
-///
-/// LEAD INTEGRATION: invoke `WidgetSnapshotWriter.shared.write(from:)` at the
-/// tail of `UsageStore.refresh()` (A1's file). This module deliberately does
-/// not import UsageStore.
+/// UsageStore refreshes this local export after each completed scan.
 enum WidgetSnapshotWriter {
 
     struct ModelBreakdown: Codable, Hashable {

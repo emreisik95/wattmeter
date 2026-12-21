@@ -23,6 +23,11 @@ struct TranscriptUsage: Decodable {
     let cache_read_input_tokens: Int?
     let cache_creation: CacheCreation?
 
+    var cacheWrite1h: Int { cache_creation?.ephemeral_1h_input_tokens ?? 0 }
+    var cacheWrite5m: Int {
+        cache_creation?.ephemeral_5m_input_tokens ?? max(0, (cache_creation_input_tokens ?? 0) - cacheWrite1h)
+    }
+
     struct CacheCreation: Decodable {
         let ephemeral_5m_input_tokens: Int?
         let ephemeral_1h_input_tokens: Int?

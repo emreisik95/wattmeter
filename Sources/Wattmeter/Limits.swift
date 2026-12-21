@@ -3,20 +3,33 @@ import SwiftUI
 
 // MARK: - Snapshot from statusline JSON
 
-struct RateLimitsSnapshot: Decodable {
-    struct Bucket: Decodable {
+struct RateLimitsSnapshot: Decodable, Equatable {
+    struct Bucket: Decodable, Equatable {
         let used_percentage: Double?
         let resets_at: Double?
     }
-    struct Limits: Decodable {
+    struct Limits: Decodable, Equatable {
         let five_hour: Bucket?
         let seven_day: Bucket?
     }
-    struct Ctx: Decodable {
+    struct Ctx: Decodable, Equatable {
         let used_percentage: Double?
     }
     let rate_limits: Limits?
     let context_window: Ctx?
+
+    func valid(at now: Date) -> Self {
+        func usable(_ bucket: Bucket?) -> Bucket? {
+            guard let pct = bucket?.used_percentage, (0...100).contains(pct) else { return nil }
+            if let reset = bucket?.resets_at, reset <= now.timeIntervalSince1970 || reset > Date.distantFuture.timeIntervalSince1970 {
+                return nil
+            }
+            return bucket
+        }
+        let ctx = context_window?.used_percentage.flatMap { (0...100).contains($0) ? Ctx(used_percentage: $0) : nil }
+        return Self(rate_limits: Limits(five_hour: usable(rate_limits?.five_hour),
+                                       seven_day: usable(rate_limits?.seven_day)), context_window: ctx)
+    }
 }
 
 enum LimitKind: String, CaseIterable, Identifiable {
@@ -47,7 +60,11 @@ struct LiveLimit {
     var fraction: Double { min(1.0, max(0, percentage / 100.0)) }
     var exceeded: Bool { percentage >= 100 }
     var nearing: Bool { percentage >= 80 && !exceeded }
-    var hasData: Bool { percentage > 0 || resetsAt != nil }
+    let hasData: Bool
+
+    func display(_ style: PercentStyle) -> String {
+        hasData ? style.format(percentage) : "—"
+    }
 }
 
 // MARK: - Store
@@ -82,24 +99,20 @@ final class LimitsConfig: ObservableObject {
     @Published private(set) var snapshot: RateLimitsSnapshot?
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var fileMissing: Bool = true
-    private var lastFingerprint: String = ""
+    @Published private(set) var installed = false
+    private var settingsMtime: Date?
     private var lastMtime: Date?
+    @Published private var directory: URL
     @Published var percentStyle: PercentStyle {
         didSet { UserDefaults.standard.set(percentStyle.rawValue, forKey: "limits.percentStyle") }
     }
     private var timer: Timer?
 
-    static var ratelimitsURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/rate_limits.json")
-    }
+    var ratelimitsURL: URL { directory.appendingPathComponent("rate_limits.json") }
+    var settingsURL: URL { directory.appendingPathComponent("settings.json") }
 
-    static var settingsURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/settings.json")
-    }
-
-    init() {
+    init(directory: URL = Parser.defaultClaudeDir) {
+        self.directory = directory
         let raw = UserDefaults.standard.string(forKey: "limits.percentStyle") ?? PercentStyle.prefix.rawValue
         self.percentStyle = PercentStyle(rawValue: raw) ?? .prefix
         load()
@@ -110,139 +123,75 @@ final class LimitsConfig: ObservableObject {
 
     deinit { timer?.invalidate() }
 
+    func switchDirectory(to newDirectory: URL) {
+        guard directory != newDirectory else { return }
+        directory = newDirectory
+        settingsMtime = nil
+        clearSnapshot()
+        load()
+    }
+
+    private func clearSnapshot() {
+        if snapshot != nil { snapshot = nil }
+        if lastUpdated != nil { lastUpdated = nil }
+        lastMtime = nil
+    }
+
     func load() {
-        let url = Self.ratelimitsURL
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            if !fileMissing { fileMissing = true }
+        let stamp = (try? fm.attributesOfItem(atPath: settingsURL.path))?[.modificationDate] as? Date
+        if settingsMtime != stamp || (stamp == nil && installed) {
+            settingsMtime = stamp
+            installed = StatusLineIntegration.installed(at: settingsURL)
+        }
+        let mtime = (try? fm.attributesOfItem(atPath: ratelimitsURL.path))?[.modificationDate] as? Date
+        if fileMissing != (mtime == nil) { fileMissing = mtime == nil }
+        guard installed, let mtime else { clearSnapshot(); return }
+        if mtime == lastMtime {
+            // A window can expire even when Claude is closed and the file never changes.
+            if let snapshot {
+                let valid = snapshot.valid(at: Date())
+                if valid != snapshot { self.snapshot = valid }
+            }
             return
         }
-        // mtime gate — skip read if unchanged
-        let mtime = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-        if let mtime, mtime == lastMtime { return }
+        guard let data = try? Data(contentsOf: ratelimitsURL),
+              let decoded = try? JSONDecoder().decode(RateLimitsSnapshot.self, from: data)
+        else { clearSnapshot(); return }
         lastMtime = mtime
-        if fileMissing { fileMissing = false }
-        guard let data = try? Data(contentsOf: url),
-              let s = try? JSONDecoder().decode(RateLimitsSnapshot.self, from: data) else { return }
-        // content fingerprint — only publish on actual change
-        let fp = "\(s.rate_limits?.five_hour?.used_percentage ?? -1)|\(s.rate_limits?.five_hour?.resets_at ?? -1)|\(s.rate_limits?.seven_day?.used_percentage ?? -1)|\(s.rate_limits?.seven_day?.resets_at ?? -1)|\(s.context_window?.used_percentage ?? -1)"
-        if fp == lastFingerprint { return }
-        lastFingerprint = fp
-        snapshot = s
-        if let mtime { lastUpdated = mtime }
+        lastUpdated = mtime
+        let valid = decoded.valid(at: Date())
+        if valid != snapshot { snapshot = valid }
     }
 
-    var isConnected: Bool { snapshot != nil }
+    var isConnected: Bool { LimitKind.allCases.contains { live($0).hasData } }
 
     func live(_ kind: LimitKind) -> LiveLimit {
-        let b: RateLimitsSnapshot.Bucket?
-        switch kind {
-        case .fiveHour: b = snapshot?.rate_limits?.five_hour
-        case .weekly:   b = snapshot?.rate_limits?.seven_day
-        }
-        return LiveLimit(
-            kind: kind,
-            percentage: b?.used_percentage ?? 0,
-            resetsAt: b?.resets_at.map { Date(timeIntervalSince1970: $0) }
-        )
+        let bucket = kind == .fiveHour ? snapshot?.rate_limits?.five_hour : snapshot?.rate_limits?.seven_day
+        return LiveLimit(kind: kind, percentage: bucket?.used_percentage ?? 0,
+                         resetsAt: bucket?.resets_at.map { Date(timeIntervalSince1970: $0) },
+                         hasData: bucket?.used_percentage != nil)
     }
 
-    var contextPercentage: Double {
-        snapshot?.context_window?.used_percentage ?? 0
-    }
+    var contextPercentage: Double? { snapshot?.context_window?.used_percentage }
 
-    // MARK: Integration installer
-
-    enum InstallResult { case installed, alreadyInstalled, settingsMissing, noStatusLine, patchFailed }
-
-    private static let teeShell: String = #"mkdir -p "$HOME/.claude" >/dev/null 2>&1; printf %s "$input" > "$HOME/.claude/rate_limits.json"; "#
-
-    private static let defaultStatusLineCommand: String =
-        #"input=$(cat); "# + teeShell +
-        #"five=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty'); week=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty'); ctx=$(echo "$input" | jq -r '.context_window.used_percentage // empty'); out=""; [ -n "$five" ] && out="5h:$(printf '%.0f' "$five")%"; [ -n "$week" ] && out="${out:+$out }7d:$(printf '%.0f' "$week")%"; [ -n "$ctx" ] && out="${out:+$out }ctx:$(printf '%.0f' "$ctx")%"; echo "$out""#
+    enum InstallResult { case installed, alreadyInstalled, patchFailed }
+    enum RemoveResult { case removed, notInstalled, settingsMissing, patchFailed }
 
     @discardableResult
     func installStatusLineIntegration() -> InstallResult {
-        let url = Self.settingsURL
-
-        // 1. Try in-place text injection (preserves key order) when current command has the standard marker.
-        if let raw = try? String(contentsOf: url, encoding: .utf8) {
-            if raw.contains("rate_limits.json") {
-                return .alreadyInstalled
-            }
-            // The marker appears inside a JSON string, so $ and quote stay literal in the text.
-            let markerJSON = #"input=$(cat); "#
-            if raw.range(of: markerJSON) != nil {
-                // Inside JSON the double-quotes are escaped as \". Build escaped tee snippet.
-                let escapedTee = #"mkdir -p \"$HOME/.claude\" >/dev/null 2>&1; printf %s \"$input\" > \"$HOME/.claude/rate_limits.json\"; "#
-                let patched = raw.replacingOccurrences(of: markerJSON, with: markerJSON + escapedTee)
-                if backupAndWrite(url: url, content: patched) { return .installed }
-                return .patchFailed
-            }
-        }
-
-        // 2. Fall back to JSON-structural edit: handles missing file, missing statusLine, custom command.
-        var obj: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url),
-           let parsed = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-            obj = parsed
-        }
-        var sl = obj["statusLine"] as? [String: Any] ?? [:]
-        var cmd = (sl["command"] as? String) ?? ""
-
-        if cmd.contains("rate_limits.json") {
-            return .alreadyInstalled
-        }
-
-        if cmd.isEmpty {
-            cmd = Self.defaultStatusLineCommand
-        } else if cmd.hasPrefix("input=$(cat); ") {
-            cmd = "input=$(cat); " + Self.teeShell + cmd.dropFirst("input=$(cat); ".count)
-        } else if cmd.contains("input=$(cat)") {
-            cmd = cmd.replacingOccurrences(
-                of: "input=$(cat)",
-                with: "input=$(cat); " + Self.teeShell.trimmingCharacters(in: .whitespaces) + " #"
-            )
-            // Above is risky — safer: wrap entire command.
-            cmd = "input=$(cat); " + Self.teeShell + cmd
-        } else {
-            // Unknown shape: wrap so existing logic still runs after the tee.
-            cmd = "input=$(cat); " + Self.teeShell + cmd
-        }
-
-        sl["command"] = cmd
-        if sl["type"] == nil { sl["type"] = "command" }
-        obj["statusLine"] = sl
-
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: obj,
-            options: [.prettyPrinted, .withoutEscapingSlashes]
-        ) else {
-            return .patchFailed
-        }
-        guard let text = String(data: data, encoding: .utf8) else { return .patchFailed }
-
-        if backupAndWrite(url: url, content: text) { return .installed }
-        return .patchFailed
+        let result = StatusLineIntegration.install(at: settingsURL)
+        settingsMtime = nil
+        load()
+        return result
     }
 
-    private func backupAndWrite(url: URL, content: String) -> Bool {
-        let fm = FileManager.default
-        // ensure parent dir
-        let dir = url.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        if fm.fileExists(atPath: url.path) {
-            let backup = url.appendingPathExtension("bak.\(Int(Date().timeIntervalSince1970))")
-            try? fm.copyItem(at: url, to: backup)
-        }
-        do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            return false
-        }
+    @discardableResult
+    func removeStatusLineIntegration() -> RemoveResult {
+        let result = StatusLineIntegration.remove(at: settingsURL)
+        settingsMtime = nil
+        load()
+        return result
     }
 
     // MARK: - F2 Tool attribution hook integration
@@ -250,58 +199,34 @@ final class LimitsConfig: ObservableObject {
     enum HookInstallResult: Equatable { case installed, alreadyInstalled, scriptCopyFailed, patchFailed }
     enum HookRemoveResult: Equatable { case removed, notInstalled, settingsMissing, patchFailed }
 
-    /// Path on disk where the bundled `log_tool.sh` wrapper is copied. Lives in `~/.claude/wattmeter/`
-    /// so that the hook command remains stable across app updates and the JSON marker for
-    /// idempotent install/uninstall is the wrapper-script path itself.
-    nonisolated static var hookWrapperURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/wattmeter/log_tool.sh")
-    }
+    private var hookWrapperURL: URL { directory.appendingPathComponent("wattmeter/log_tool.sh") }
 
-    /// Expanded marker prefix used to identify Wattmeter-owned hook entries.
-    /// An entry is OURS iff its `command` STARTS WITH this expanded path.
-    nonisolated static var hookMarkerPrefix: String { hookWrapperURL.path }
-
-    /// Install the bundled wrapper script under `~/.claude/wattmeter/log_tool.sh`, then merge
-    /// `PreToolUse` / `PostToolUse` hooks into `~/.claude/settings.json`. Existing hooks (with
-    /// other markers) are preserved. Idempotent: a second call is a no-op.
     @discardableResult
     func installToolHooks(bundledScriptURL: URL? = nil) -> HookInstallResult {
-        let wrapper = Self.hookWrapperURL
+        let wrapper = hookWrapperURL
         let source = bundledScriptURL ?? Self.defaultBundledScriptURL()
         // 1. Copy wrapper script.
         if !Self.copyHookWrapper(from: source, to: wrapper) {
             return .scriptCopyFailed
         }
         // 2. Merge into settings.json.
-        return Self.mergeToolHooks(settingsURL: Self.settingsURL, wrapperPath: wrapper.path)
+        return Self.mergeToolHooks(settingsURL: settingsURL, wrapperPath: wrapper.path)
     }
 
-    /// Remove ALL hook entries whose `command` starts with our wrapper-script marker prefix.
+    /// Remove ALL hook entries whose `command` matches our wrapper and phase.
     /// Does not delete the wrapper script itself (cheap, harmless to leave on disk).
     @discardableResult
     func removeToolHooks() -> HookRemoveResult {
-        Self.filterToolHooks(settingsURL: Self.settingsURL, markerPrefix: Self.hookMarkerPrefix)
+        Self.filterToolHooks(settingsURL: settingsURL, markerPrefix: hookWrapperURL.path)
     }
 
     // MARK: - Hook install/remove implementation (static so it's unit-testable)
 
-    /// Test seam: pass the path to the bundled `log_tool.sh` (defaults to `Bundle.module` lookup
-    /// when SwiftPM resources are available, falling back to a sibling Resources/ directory).
     nonisolated static func defaultBundledScriptURL() -> URL? {
-        // SPM resource bundle (when available — requires .process in Package.swift, which we
-        // intentionally don't set so this stays portable across binary distributions).
-        // Fall through to repo-local Resources/ lookup so dev/test still finds the file.
-        let candidates: [URL] = [
-            URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()        // Sources/Wattmeter
-                .deletingLastPathComponent()        // Sources
-                .deletingLastPathComponent()        // repo root
-                .appendingPathComponent("Resources/log_tool.sh"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("Resources/log_tool.sh")
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            return Bundle.main.url(forResource: "log_tool", withExtension: "sh")
+        }
+        return Bundle.module.url(forResource: "log_tool", withExtension: "sh")
     }
 
     nonisolated static func copyHookWrapper(from source: URL?, to dest: URL) -> Bool {
@@ -310,19 +235,7 @@ final class LimitsConfig: ObservableObject {
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        guard let source else {
-            // No bundled source — last resort: synthesize a minimal wrapper inline so the
-            // installer doesn't silently fail in environments where the resource isn't shipped.
-            let inline = Self.inlineWrapperScript
-            do {
-                try inline.write(to: dest, atomically: true, encoding: .utf8)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-                return true
-            } catch {
-                return false
-            }
-        }
-        guard let data = try? Data(contentsOf: source) else { return false }
+        guard let source, let data = try? Data(contentsOf: source) else { return false }
         do {
             try data.write(to: dest, options: .atomic)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
@@ -332,30 +245,35 @@ final class LimitsConfig: ObservableObject {
         }
     }
 
+    nonisolated private static func hookCommand(_ path: String, phase: String) -> String {
+        let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return (path.range(of: "^[a-zA-Z0-9_./-]+$", options: .regularExpression) == nil ? quoted : path) + " " + phase
+    }
+
+    nonisolated private static func owns(_ command: String, path: String) -> Bool {
+        ["pre", "post"].contains { command == hookCommand(path, phase: $0) || command == path + " " + $0 }
+    }
+
     /// Merge our PreToolUse + PostToolUse entries into `settings.json` at `settingsURL`.
     /// Atomic write. Preserves all unrelated keys and all third-party hook entries.
     nonisolated static func mergeToolHooks(settingsURL: URL, wrapperPath: String) -> HookInstallResult {
-        let fm = FileManager.default
-        var obj: [String: Any] = [:]
-        if let data = try? Data(contentsOf: settingsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-            obj = parsed
-        }
-        var hooks = obj["hooks"] as? [String: Any] ?? [:]
-
+        guard var settings = ClaudeSettings(settingsURL),
+              settings.values["hooks"] == nil || settings.values["hooks"] is [String: Any] else { return .patchFailed }
+        var hooks = settings.values["hooks"] as? [String: Any] ?? [:]
         // Build our group entry (matcher: "*", hooks: [{type:"command", command:"<wrapper> <phase>"}])
         func ourEntry(phase: String) -> [String: Any] {
             return [
                 "matcher": "*",
                 "hooks": [[
                     "type": "command",
-                    "command": "\(wrapperPath) \(phase)"
+                    "command": hookCommand(wrapperPath, phase: phase)
                 ] as [String: Any]]
             ]
         }
 
         var changed = false
         for (key, phase) in [("PreToolUse", "pre"), ("PostToolUse", "post")] {
+            guard hooks[key] == nil || hooks[key] is [Any] else { return .patchFailed }
             var arr = hooks[key] as? [Any] ?? []
             let alreadyHasOurs = arr.contains { item in
                 guard let dict = item as? [String: Any],
@@ -363,7 +281,7 @@ final class LimitsConfig: ObservableObject {
                 return inner.contains { h in
                     guard let hd = h as? [String: Any],
                           let cmd = hd["command"] as? String else { return false }
-                    return cmd.hasPrefix(wrapperPath)
+                    return owns(cmd, path: wrapperPath)
                 }
             }
             if !alreadyHasOurs {
@@ -376,46 +294,18 @@ final class LimitsConfig: ObservableObject {
         if !changed {
             return .alreadyInstalled
         }
-        obj["hooks"] = hooks
-
-        // Atomic write: write to tmp then rename.
-        let dir = settingsURL.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        // Backup existing.
-        if fm.fileExists(atPath: settingsURL.path) {
-            let backup = settingsURL.appendingPathExtension("bak.\(Int(Date().timeIntervalSince1970))")
-            try? fm.copyItem(at: settingsURL, to: backup)
-        }
-        guard let out = try? JSONSerialization.data(
-            withJSONObject: obj,
-            options: [.prettyPrinted, .withoutEscapingSlashes]
-        ) else { return .patchFailed }
-
-        let tmp = settingsURL.appendingPathExtension("tmp.\(UUID().uuidString)")
-        do {
-            try out.write(to: tmp, options: .atomic)
-            // Atomic rename. Use replaceItemAt so it works even if target exists.
-            _ = try fm.replaceItemAt(settingsURL, withItemAt: tmp)
-            return .installed
-        } catch {
-            try? fm.removeItem(at: tmp)
-            return .patchFailed
-        }
+        settings.values["hooks"] = hooks
+        return settings.save() ? .installed : .patchFailed
     }
 
-    /// Remove all hook entries whose inner command starts with `markerPrefix`.
+    /// Remove all hook entries whose inner command matches our wrapper and phase.
     /// If after filtering an outer entry has no remaining inner hooks, the outer entry itself
     /// is dropped. Removes empty arrays (and the `hooks` key if it becomes empty).
     nonisolated static func filterToolHooks(settingsURL: URL, markerPrefix: String) -> HookRemoveResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: settingsURL.path) else { return .settingsMissing }
-        guard let data = try? Data(contentsOf: settingsURL),
-              var obj = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
-            return .patchFailed
-        }
-        guard var hooks = obj["hooks"] as? [String: Any] else { return .notInstalled }
+        guard var settings = ClaudeSettings(settingsURL) else { return .patchFailed }
+        guard var hooks = settings.values["hooks"] as? [String: Any] else { return .notInstalled }
 
         var changed = false
         for key in ["PreToolUse", "PostToolUse"] {
@@ -431,7 +321,7 @@ final class LimitsConfig: ObservableObject {
                     let keptInner = inner.filter { h in
                         guard let hd = h as? [String: Any],
                               let cmd = hd["command"] as? String else { return true }
-                        return !cmd.hasPrefix(markerPrefix)
+                        return !owns(cmd, path: markerPrefix)
                     }
                     if keptInner.count == inner.count {
                         filtered.append(item)
@@ -458,64 +348,11 @@ final class LimitsConfig: ObservableObject {
 
         if !changed { return .notInstalled }
         if hooks.isEmpty {
-            obj.removeValue(forKey: "hooks")
+            settings.values.removeValue(forKey: "hooks")
         } else {
-            obj["hooks"] = hooks
+            settings.values["hooks"] = hooks
         }
 
-        guard let out = try? JSONSerialization.data(
-            withJSONObject: obj,
-            options: [.prettyPrinted, .withoutEscapingSlashes]
-        ) else { return .patchFailed }
-        let tmp = settingsURL.appendingPathExtension("tmp.\(UUID().uuidString)")
-        do {
-            try out.write(to: tmp, options: .atomic)
-            _ = try fm.replaceItemAt(settingsURL, withItemAt: tmp)
-            return .removed
-        } catch {
-            try? fm.removeItem(at: tmp)
-            return .patchFailed
-        }
-    }
-
-    /// Minimal fallback wrapper used only when no `Resources/log_tool.sh` is found. Kept in sync
-    /// with `Resources/log_tool.sh`.
-    nonisolated private static let inlineWrapperScript: String = """
-    #!/bin/sh
-    phase="${1:-unknown}"
-    out="$HOME/.claude/wattmeter_tools.jsonl"
-    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    payload=$(cat 2>/dev/null || printf '')
-    mkdir -p "$HOME/.claude" 2>/dev/null || exit 0
-    tool=""
-    if command -v jq >/dev/null 2>&1; then
-        tool=$(printf '%s' "$payload" | jq -rc '.tool_name // .tool // empty' 2>/dev/null || printf '')
-    fi
-    esc_payload=$(printf '%s' "$payload" | tr -d '\\n\\r' | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')
-    esc_tool=$(printf '%s' "$tool" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')
-    printf '{"ts":"%s","phase":"%s","tool":"%s","raw":"%s"}\\n' \\
-        "$ts" "$phase" "$esc_tool" "$esc_payload" >> "$out" 2>/dev/null
-    exit 0
-    """
-
-    enum RemoveResult { case removed, notInstalled, settingsMissing, patchFailed }
-
-    @discardableResult
-    func removeStatusLineIntegration() -> RemoveResult {
-        let url = Self.settingsURL
-        guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
-            return .settingsMissing
-        }
-        let inject = #"mkdir -p \"$HOME/.claude\" >/dev/null 2>&1; printf %s \"$input\" > \"$HOME/.claude/rate_limits.json\"; "#
-        guard raw.contains(inject) else {
-            return .notInstalled
-        }
-        let cleaned = raw.replacingOccurrences(of: inject, with: "")
-        do {
-            try cleaned.write(to: url, atomically: true, encoding: .utf8)
-            return .removed
-        } catch {
-            return .patchFailed
-        }
+        return settings.save() ? .removed : .patchFailed
     }
 }

@@ -1,11 +1,6 @@
 import Foundation
-import os
 
-/// Slack-compatible webhook delivery. Payload shape mirrors a minimal
-/// Slack Incoming Webhook: `{ "text": "...", "username": "Wattmeter", "attachments": [...] }`
-/// which also passes through Discord/Mattermost-compatible endpoints.
-///
-/// URLs are NEVER logged in cleartext — see `WebhookRedaction.redact(_:)`.
+/// Slack and generic endpoints use text. Native Discord uses content.
 struct WebhookPayload: Codable, Equatable {
     let text: String
     let username: String?
@@ -31,14 +26,25 @@ protocol WebhookHTTPClient {
 
 struct URLSessionWebhookClient: WebhookHTTPClient {
     let session: URLSession
-    init(session: URLSession = .shared) { self.session = session }
+    init(session: URLSession = URLSession(configuration: .ephemeral)) { self.session = session }
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
 
     func post(url: URL, body: Data) async throws -> (Data, URLResponse) {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 10
+        req.httpShouldHandleCookies = false
         req.httpBody = body
-        return try await session.data(for: req)
+        return try await session.data(for: req, delegate: NoRedirect())
     }
 }
 
@@ -58,47 +64,44 @@ enum WebhookError: Error, CustomStringConvertible {
 
 final class WebhookSender {
     private let client: WebhookHTTPClient
-    private let log = Logger(subsystem: "dev.emreisik.Wattmeter", category: "webhook")
-
     init(client: WebhookHTTPClient = URLSessionWebhookClient()) {
         self.client = client
     }
 
-    /// Sends a payload to a raw URL string. URL is NOT retained or logged.
-    @discardableResult
-    func send(_ payload: WebhookPayload, to urlString: String) async throws -> Int {
-        guard let url = URL(string: urlString) else {
-            throw WebhookError.transport("invalid URL")
-        }
-        let redacted = WebhookRedaction.redact(urlString)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let body = try? encoder.encode(payload) else {
-            throw WebhookError.encoding
-        }
-        do {
-            let (_, resp) = try await client.post(url: url, body: body)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            log.info("webhook delivered to \(redacted, privacy: .public) status=\(code, privacy: .public)")
-            if !(200...299).contains(code) {
-                throw WebhookError.http(code)
-            }
-            return code
-        } catch let e as WebhookError {
-            throw e
-        } catch {
-            log.error("webhook transport error to \(redacted, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            throw WebhookError.transport(error.localizedDescription)
-        }
+    static func endpoint(_ input: String) -> URL? {
+        guard !input.contains(where: { $0.isWhitespace }),
+              let url = URL(string: input, encodingInvalidCharacters: false),
+              url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.fragment == nil else { return nil }
+        return url
     }
 
-    /// Convenience: looks up the URL by keychain ref and sends.
     @discardableResult
-    func send(_ payload: WebhookPayload, keychainRef: String) async throws -> Int {
-        guard let url = KeychainWebhookStore.load(ref: keychainRef) else {
-            throw WebhookError.transport("no webhook for ref")
+    func send(_ payload: WebhookPayload, to urlString: String) async throws -> Int {
+        guard let url = Self.endpoint(urlString) else { throw BudgetError.endpoint }
+        let host = url.host?.lowercased() ?? ""
+        let discord = ["discord.com", "discordapp.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+        let body: Data
+        if discord && url.lastPathComponent != "slack" {
+            let detail = payload.attachments?.map(\.text) ?? []
+            let content = ([payload.text] + detail).joined(separator: "\n")
+            body = try JSONSerialization.data(withJSONObject: [
+                "content": content, "allowed_mentions": ["parse": [String]()]
+            ])
+        } else {
+            body = try JSONEncoder().encode(payload)
         }
-        return try await send(payload, to: url)
+        do {
+            let (_, response) = try await client.post(url: url, body: body)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(code) else { throw WebhookError.http(code) }
+            return code
+        } catch let error as WebhookError {
+            throw error
+        } catch {
+            // Underlying URL errors can include the complete secret URL.
+            throw WebhookError.transport("request failed")
+        }
     }
 
     /// Builds a payload for a budget exceeded event.
@@ -110,7 +113,7 @@ final class WebhookSender {
             attachments: [
                 .init(
                     title: budget.label,
-                    text: "Window: \(budget.window.rawValue) · Cap: $\(String(format: "%.2f", budget.amountUSD))",
+                    text: "Window: \(budget.window.title) · Cap: $\(String(format: "%.2f", budget.amountUSD))",
                     color: "#d62728"
                 )
             ]

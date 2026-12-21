@@ -44,6 +44,8 @@ step() { echo -e "${YEL}== $* ==${NC}"; }
 
 # Preflight
 if [[ $DEV_MODE -eq 0 ]]; then
+    [[ "$(git branch --show-current)" == main ]] || fail "release from main"
+    command -v uvx >/dev/null || fail "install uv for headless DMG packaging"
     [[ -z "$(git status --porcelain)" ]] || fail "working tree dirty — commit/stash first"
     git rev-parse "$TAG" >/dev/null 2>&1 && fail "tag $TAG already exists"
     gh release view "$TAG" >/dev/null 2>&1 && fail "release $TAG already exists on GitHub"
@@ -105,6 +107,7 @@ xcrun notarytool submit Wattmeter.dmg --keychain-profile "$PROFILE" --wait \
 grep -q "status: Accepted" "$NOTARIZE_LOG" || fail "notarization rejected"
 rm -f "$NOTARIZE_LOG"
 xcrun stapler staple Wattmeter.dmg
+xcrun stapler validate Wattmeter.dmg
 spctl -a -t open --context context:primary-signature -vv Wattmeter.dmg
 ok "notarized + stapled"
 
@@ -114,32 +117,26 @@ SIGN_OUTPUT=$("$SIGN_UPDATE" Wattmeter.dmg)
 ED_SIG=$(echo "$SIGN_OUTPUT" | sed -E 's/.*sparkle:edSignature="([^"]+)".*/\1/')
 LENGTH=$(echo "$SIGN_OUTPUT" | sed -E 's/.*length="([0-9]+)".*/\1/')
 [[ -n "$ED_SIG" && -n "$LENGTH" ]] || fail "sign_update output unparseable: $SIGN_OUTPUT"
-ok "EdDSA sig $ED_SIG"
+[[ "$LENGTH" == "$(stat -f %z Wattmeter.dmg)" ]] || fail "DMG size mismatch"
+"$SIGN_UPDATE" --verify Wattmeter.dmg "$ED_SIG"
+ok "Sparkle signature verified"
 
 # 7. Commit version bump + tag + push
 step "commit + tag"
 git add "$INFO_PLIST"
 git commit -m "Release $TAG" >/dev/null
 git tag "$TAG"
-git push origin main "$TAG"
+git push --atomic origin main "$TAG"
 ok "pushed $TAG"
 
 # 8. GitHub release
 step "publish release"
-NOTES_FILE=$(mktemp)
-cat > "$NOTES_FILE" <<EOF
-Wattmeter $TAG
-
-Drag the DMG into /Applications. First launch: click **Connect to Claude limits**.
-
-See full feature list and screenshots at the [README](https://github.com/emreisik95/wattmeter#readme).
-
-**Signed + notarized.** Gatekeeper will accept it directly — no right-click bypass needed.
-
-**Auto-updates** via Sparkle — Wattmeter checks once a day and prompts you to install.
-EOF
-gh release create "$TAG" Wattmeter.dmg --title "Wattmeter $TAG" --notes-file "$NOTES_FILE"
-rm -f "$NOTES_FILE"
+NOTES_FILE="docs/releases/$VERSION.md"
+if [[ -s "$NOTES_FILE" ]]; then
+    gh release create "$TAG" Wattmeter.dmg --verify-tag --title "Wattmeter $TAG" --notes-file "$NOTES_FILE"
+else
+    gh release create "$TAG" Wattmeter.dmg --verify-tag --title "Wattmeter $TAG" --generate-notes
+fi
 ok "release $TAG published"
 
 # 9. Update appcast.xml + push
@@ -186,6 +183,10 @@ p = pathlib.Path("appcast.xml")
 xml = p.read_text()
 xml = re.sub(r"(<description>Wattmeter auto-update feed</description>\n)",
              r"\1" + item + "\n", xml, count=1)
+import xml.etree.ElementTree as ET
+ET.fromstring(xml)
+if item not in xml:
+    raise SystemExit("Appcast insertion failed")
 p.write_text(xml)
 PY
 fi

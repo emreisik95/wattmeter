@@ -35,11 +35,18 @@ if [[ -f Sources/Wattmeter/Resources/pricing.json ]]; then
     cp -f Sources/Wattmeter/Resources/pricing.json "$APP/Contents/Resources/pricing.json"
 fi
 
+cp -f Sources/Wattmeter/Resources/log_tool.sh "$APP/Contents/Resources/log_tool.sh"
+
 # Drop any stale SPM resource bundle from previous builds.
 rm -rf "$APP/Contents/Resources/Wattmeter_Wattmeter.bundle" "$APP/Wattmeter_Wattmeter.bundle"
 
 # Strip symbols from final binary for smaller distribution
 strip -x -S "$BIN" 2>/dev/null || true
+
+# strip invalidates the linker's ad-hoc signature. Sign the completed local
+# bundle. The release pipeline replaces this signature with Developer ID.
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "Built: $(pwd)/$APP ($(du -h "$BIN" | cut -f1))"
 echo "Open with: open $(pwd)/$APP"

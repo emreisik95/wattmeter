@@ -19,7 +19,7 @@ extension ProfileManager {
         let activeID: UUID?
     }
 
-    /// Load from disk; if missing or empty, auto-discover from ~/.claude and ~/.codex/sessions.
+    /// Load from disk; if missing or empty, auto-discover from ~/.claude.
     /// Safe to call multiple times. Idempotent.
     func bootstrap() {
         if loadFromDisk() {
@@ -35,8 +35,10 @@ extension ProfileManager {
         guard let data = try? Data(contentsOf: url) else { return false }
         guard let p = try? JSONDecoder().decode(Persisted.self, from: data) else { return false }
         guard !p.profiles.isEmpty else { return false }
-        self.profiles = p.profiles
-        self.activeID = p.activeID ?? p.profiles.first?.id
+        // Older releases registered the Codex rollout folder as a Claude root.
+        profiles = p.profiles.filter { $0.claudeDir.standardizedFileURL.path != CodexProvider.defaultSessionsDir.standardizedFileURL.path }
+        guard !profiles.isEmpty else { return false }
+        activeID = profiles.first { $0.id == p.activeID }?.id ?? profiles.first?.id
         return true
     }
 
@@ -49,25 +51,9 @@ extension ProfileManager {
 
     /// Scan known directories and pre-populate with whatever profiles look usable.
     func autoDiscover() {
-        var found: [UsageProfile] = []
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let claudeDir = home.appendingPathComponent(".claude")
-        if FileManager.default.fileExists(atPath: claudeDir.path) {
-            found.append(UsageProfile(label: "Claude (default)", claudeDir: claudeDir))
-        }
-        // Codex sessions live under ~/.codex/sessions/*.jsonl. We don't yet *consume* them
-        // from this view, but registering as a profile lets the lead wire it to providers later.
-        let codexDir = home.appendingPathComponent(".codex/sessions")
-        if FileManager.default.fileExists(atPath: codexDir.path) {
-            found.append(UsageProfile(label: "Codex sessions", claudeDir: codexDir))
-        }
-        if found.isEmpty {
-            // No directories detected — still register the default ~/.claude so the user
-            // sees *something*; activeClaudeDir already falls back to ~/.claude anyway.
-            found.append(UsageProfile(label: "Claude (default)", claudeDir: claudeDir))
-        }
-        self.profiles = found
-        self.activeID = found.first?.id
+        let profile = UsageProfile(label: "Default", claudeDir: Parser.defaultClaudeDir)
+        profiles = [profile]
+        activeID = profile.id
     }
 
     /// Add a profile + persist.

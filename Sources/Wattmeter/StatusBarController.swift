@@ -65,14 +65,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             button.imagePosition = .imageLeft
         }
 
+        limits.switchDirectory(to: profileManager.activeClaudeDir)
         observe()
+        evaluateNotifications()
         refreshTitle()
         scheduleDataRefresh()
         Task { @MainActor in
-            if store.entries.isEmpty {
-                await store.refresh()
-                refreshTitle()
-            }
+            await store.refresh()
+            refreshTitle()
         }
     }
 
@@ -82,6 +82,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     private func observe() {
+        profileManager.$profiles.combineLatest(profileManager.$activeID)
+            .map { profiles, id in profiles.first { $0.id == id }?.claudeDir ?? Parser.defaultClaudeDir }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] dir in
+                guard let self, self.profileManager.activeClaudeDir == dir else { return }
+                NotificationManager.shared.reset()
+                self.limits.switchDirectory(to: dir)
+                self.toolUsageStore.clear()
+                Task { await self.store.refresh() }
+                Task { await self.toolUsageStore.refresh() }
+            }
+            .store(in: &cancellables)
         limits.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -107,9 +121,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     private func evaluateNotifications() {
-        guard limits.isConnected else { return }
-        NotificationManager.shared.evaluate(kind: .fiveHour, percentage: limits.live(.fiveHour).percentage)
-        NotificationManager.shared.evaluate(kind: .weekly,   percentage: limits.live(.weekly).percentage)
+        for kind in LimitKind.allCases { NotificationManager.shared.evaluate(limits.live(kind)) }
     }
 
     private func scheduleDataRefresh() {
@@ -148,20 +160,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             switch display {
             case .iconOnly, .burnRate: text = ""
             case .iconPct, .pctOnly:
-                text = style.format(l.percentage)
+                text = l.display(style)
             case .dual:
-                text = "5h \(style.format(l.percentage)) · 7d \(style.format(w.percentage))"
+                text = "5h \(l.display(style)) · 7d \(w.display(style))"
             case .pctReset:
                 if let r = l.resetsAt {
                     let f = DateFormatter(); f.dateFormat = "HH:mm"
-                    text = "\(style.format(l.percentage)) · \(f.string(from: r))"
+                    text = "\(l.display(style)) · \(f.string(from: r))"
                 } else {
-                    text = style.format(l.percentage)
+                    text = l.display(style)
                 }
             }
         }
 
-        if display == .pctOnly {
+        if display == .pctOnly && !text.isEmpty {
             button.image = nil
         } else {
             let img = NSImage(systemSymbolName: "brain.head.profile", accessibilityDescription: "Wattmeter")
@@ -195,7 +207,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     /// Public entry point for URL scheme open action.
-    func openPopover() { togglePopover() }
+    func openPopover() { if !popover.isShown { togglePopover() } }
 
     private func togglePopover() {
         guard let button = statusItem.button else { return }
@@ -246,7 +258,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let w = limits.live(.weekly)
         let header: String
         if limits.isConnected {
-            header = "5h \(limits.percentStyle.format(l.percentage))   ·   7d \(limits.percentStyle.format(w.percentage))"
+            header = "5h \(l.display(limits.percentStyle))   ·   7d \(w.display(limits.percentStyle))"
         } else {
             header = "Not connected to Claude limits"
         }
@@ -366,6 +378,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         )
         sound.target = self
         sound.state = NotificationManager.shared.soundOnExceed ? .on : .off
+        sound.isEnabled = NotificationManager.shared.enabled || NotificationManager.shared.budgetAlerts
         menu.addItem(sound)
 
         // Launch at login
@@ -397,17 +410,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         // File shortcuts
         let openFiles = NSMenuItem(title: "Open in Finder", action: nil, keyEquivalent: "")
         let openFilesMenu = NSMenu()
-        openFilesMenu.addItem(item("~/.claude", action: #selector(openClaudeDir), key: ""))
+        openFilesMenu.addItem(item("Claude profile folder", action: #selector(openClaudeDir), key: ""))
         openFilesMenu.addItem(item("rate_limits.json", action: #selector(openRateLimitsFile), key: ""))
         openFilesMenu.addItem(item("settings.json", action: #selector(openSettingsFile), key: ""))
         openFiles.submenu = openFilesMenu
         menu.addItem(openFiles)
 
         // Integration
-        let intLabel = limits.isConnected ? "Reinstall Statusline Hook" : "Install Statusline Hook"
+        let intLabel = limits.installed ? "Reinstall Statusline Hook" : "Install Statusline Hook"
         let install = item(intLabel, action: #selector(installIntegrationItem), key: "")
         menu.addItem(install)
-        if limits.isConnected || !limits.fileMissing {
+        if limits.installed {
             let uninstall = item("Uninstall Statusline Hook", action: #selector(uninstallIntegrationItem), key: "")
             menu.addItem(uninstall)
         }
@@ -434,7 +447,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     // MARK: - Menu actions
 
-    @objc private func openDashboardItem() { togglePopover() }
+    @objc private func openDashboardItem() { openPopover() }
     @objc private func refreshItem() {
         Task { await store.refresh() }
         limits.load()
@@ -483,8 +496,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let today = Forecasting.costToday(store.entries)
         let week  = Forecasting.costThisWeek(store.entries)
         let parts: [String] = [
-            limits.isConnected ? "5h:\(Int(l.percentage.rounded()))%" : "5h:-",
-            limits.isConnected ? "7d:\(Int(w.percentage.rounded()))%" : "7d:-",
+            l.hasData ? "5h:\(Int(l.percentage.rounded()))%" : "5h:-",
+            w.hasData ? "7d:\(Int(w.percentage.rounded()))%" : "7d:-",
             String(format: "today:$%.2f", today),
             String(format: "week:$%.2f", week),
         ]
@@ -524,11 +537,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func openClaudeDir() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        let dir = profileManager.activeClaudeDir
         NSWorkspace.shared.activateFileViewerSelecting([dir])
     }
     @objc private func openRateLimitsFile() {
-        let u = LimitsConfig.ratelimitsURL
+        let u = limits.ratelimitsURL
         if FileManager.default.fileExists(atPath: u.path) {
             NSWorkspace.shared.activateFileViewerSelecting([u])
         } else {
@@ -536,7 +549,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
     @objc private func openSettingsFile() {
-        let u = LimitsConfig.settingsURL
+        let u = limits.settingsURL
         NSWorkspace.shared.activateFileViewerSelecting([u])
     }
 

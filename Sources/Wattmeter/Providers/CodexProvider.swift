@@ -21,6 +21,7 @@ struct CodexProvider: UsageProvider {
 
     /// Optional override for the sessions directory; defaults to `~/.codex/sessions`.
     var sessionsDirOverride: URL?
+    var cache = TranscriptCache()
 
     init(sessionsDirOverride: URL? = nil, isEnabled: Bool = true) {
         self.sessionsDirOverride = sessionsDirOverride
@@ -35,35 +36,51 @@ struct CodexProvider: UsageProvider {
     func fetch() async -> [UsageEntry] {
         let dir = sessionsDirOverride ?? Self.defaultSessionsDir
         return await Task.detached(priority: .utility) { () -> [UsageEntry] in
-            Self.loadAllEntries(sessionsDir: dir)
+            Self.loadAllEntries(sessionsDir: dir, cache: cache)
         }.value
     }
 
     // MARK: - Parsing
 
-    static func loadAllEntries(sessionsDir: URL) -> [UsageEntry] {
+    static func loadAllEntries(sessionsDir: URL, cache: TranscriptCache = TranscriptCache()) -> [UsageEntry] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sessionsDir.path) else { return [] }
         guard let enumerator = fm.enumerator(
             at: sessionsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
         var out: [UsageEntry] = []
+        var live = Set<URL>()
         for case let url as URL in enumerator where url.pathExtension == "jsonl" {
             // Skip Codex's `index/by-dir/*.jsonl` shortcut files — those are
             // aggregated pointers, not rollouts.
             if url.path.contains("/sessions/index/") { continue }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let entries = parseRollout(data: data, fileURL: url)
+            if Task.isCancelled { return [] }
+            guard let info = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
+                  info.isRegularFile == true, let modified = info.contentModificationDate,
+                  let bytes = info.fileSize else { continue }
+            live.insert(url)
+            let entries = cache.entries(at: url, modified: modified, bytes: bytes) {
+                try? parseRollout(fileURL: url) { visit in try JSONLines.read(url, visit: visit) }
+            }
             out.append(contentsOf: entries)
         }
+        cache.retain(live)
         return out
     }
 
     /// Parse one rollout file. Visible for testing.
     static func parseRollout(data: Data, fileURL: URL) -> [UsageEntry] {
+        parseRollout(fileURL: fileURL) { visit in
+            for line in data.split(separator: 0x0A) { visit(line) }
+        }
+    }
+
+    private static let markers = ["session_meta", "turn_context", "token_count"].map { Data($0.utf8) }
+
+    private static func parseRollout(fileURL: URL, read: ((Data) -> Void) throws -> Void) rethrows -> [UsageEntry] {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoFallback = ISO8601DateFormatter()
@@ -77,9 +94,11 @@ struct CodexProvider: UsageProvider {
         var entries: [UsageEntry] = []
         var lineIdx = 0
 
-        for chunk in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+        var previousTotal: CodexTokenUsage?
+        try read { chunk in
             lineIdx += 1
-            guard let event = try? decoder.decode(CodexEvent.self, from: Data(chunk)) else { continue }
+            guard markers.contains(where: { chunk.range(of: $0) != nil }),
+                  let event = try? decoder.decode(CodexEvent.self, from: chunk) else { return }
 
             // session_meta sets the session id + cwd
             if event.type == "session_meta", let payload = event.payload {
@@ -87,7 +106,7 @@ struct CodexProvider: UsageProvider {
                 if let cwd = payload.cwd, !cwd.isEmpty {
                     projectName = URL(fileURLWithPath: cwd).lastPathComponent
                 }
-                continue
+                return
             }
 
             // turn_context updates the active model
@@ -96,7 +115,7 @@ struct CodexProvider: UsageProvider {
                 if let cwd = payload.cwd, !cwd.isEmpty {
                     projectName = URL(fileURLWithPath: cwd).lastPathComponent
                 }
-                continue
+                return
             }
 
             // event_msg with payload.type == "token_count"
@@ -105,9 +124,20 @@ struct CodexProvider: UsageProvider {
                payload.type == "token_count",
                let info = payload.info,
                let last = info.last_token_usage {
-                let inputTokens = last.input_tokens ?? 0
-                let cached = last.cached_input_tokens ?? 0
-                let outputTokens = last.output_tokens ?? 0
+                guard let ts = event.timestamp, let date = iso.date(from: ts) ?? isoFallback.date(from: ts) else { return }
+                // A quota/status refresh can repeat the last turn unchanged.
+                if let total = info.total_token_usage, total != CodexTokenUsage.empty {
+                    guard total != previousTotal else { return }
+                    previousTotal = total
+                } else {
+                    previousTotal = nil
+                }
+                // Codex reports cached tokens as a subset of input.
+                let input = max(0, last.input_tokens ?? 0)
+                let cached = min(input, max(0, last.cached_input_tokens ?? 0))
+                let inputTokens = input - cached
+                let outputTokens = max(0, last.output_tokens ?? 0)
+                guard input > 0 || outputTokens > 0 else { return }
 
                 // Reconstruct a TranscriptUsage so we can reuse Pricing.cost().
                 // Codex's `cached_input_tokens` are read-from-cache style; we map
@@ -121,7 +151,6 @@ struct CodexProvider: UsageProvider {
                 )
                 let cost = Pricing.cost(usage: pricingUsage, model: currentModel)
 
-                let date = (event.timestamp.flatMap { iso.date(from: $0) ?? isoFallback.date(from: $0) }) ?? Date()
                 let entry = UsageEntry(
                     id: "codex|\(sessionId)|\(lineIdx)",
                     timestamp: date,
@@ -167,7 +196,8 @@ private struct CodexInfo: Decodable {
     let total_token_usage: CodexTokenUsage?
 }
 
-private struct CodexTokenUsage: Decodable {
+private struct CodexTokenUsage: Decodable, Equatable {
+    static let empty = Self(input_tokens: nil, cached_input_tokens: nil, output_tokens: nil, reasoning_output_tokens: nil, total_tokens: nil)
     let input_tokens: Int?
     let cached_input_tokens: Int?
     let output_tokens: Int?

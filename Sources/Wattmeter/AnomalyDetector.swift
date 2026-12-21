@@ -1,11 +1,6 @@
 import Foundation
 
-/// F12 — Anomaly detector. Compares today's cost against a rolling baseline (default 30d)
-/// and emits a `BudgetEvent(kind: .anomaly)` into a `BudgetEvaluator` event stream when
-/// today exceeds `mean + 3σ` OR `2× mean` (whichever is larger).
-///
-/// Detector emits via `BudgetEvaluator.push(_:)`; F1 + F12 share a single notification
-/// pipeline so users never get duplicate alerts.
+/// Compares today with complete days in the preceding 30-day window.
 enum AnomalyDetector {
 
     struct Baseline: Equatable {
@@ -20,6 +15,7 @@ enum AnomalyDetector {
         let baseline: Baseline
         let threshold: Double
         let reason: String
+        var hasBaseline: Bool { baseline.mean >= 0.01 && baseline.sampleDays >= 3 }
     }
 
     /// Compute the threshold used by `analyze`. Exposed for tests.
@@ -31,20 +27,25 @@ enum AnomalyDetector {
     /// Compute rolling baseline (mean, stddev) over the trailing `days` days BEFORE today.
     /// Today is excluded from the baseline so a spike doesn't contaminate its own threshold.
     static func baseline(entries: [UsageEntry], days: Int = 30, now: Date = Date(), calendar: Calendar = .current) -> Baseline {
+        guard days > 0 else { return Baseline(mean: 0, stddev: 0, sampleDays: 0) }
         let startOfToday = calendar.startOfDay(for: now)
         guard let baselineStart = calendar.date(byAdding: .day, value: -days, to: startOfToday) else {
             return Baseline(mean: 0, stddev: 0, sampleDays: 0)
         }
-        // Bucket by day.
+        // Include quiet days only after the first observed cost. New accounts
+        // must not look anomalous because we invented 29 zero-cost days.
+        guard let first = entries.lazy.filter({ $0.timestamp < startOfToday && $0.cost > 0 })
+            .map(\.timestamp).min() else { return Baseline(mean: 0, stddev: 0, sampleDays: 0) }
+        let historyStart = max(baselineStart, calendar.startOfDay(for: first))
         var byDay: [Date: Double] = [:]
         // Pre-populate every day with 0 so quiet days are part of the mean.
         for i in 0..<days {
-            if let d = calendar.date(byAdding: .day, value: i, to: baselineStart) {
+            if let d = calendar.date(byAdding: .day, value: i, to: baselineStart), d >= historyStart {
                 byDay[d] = 0
             }
         }
         for e in entries {
-            guard e.timestamp >= baselineStart && e.timestamp < startOfToday else { continue }
+            guard e.timestamp >= historyStart && e.timestamp < startOfToday && e.cost.isFinite && e.cost > 0 else { continue }
             let day = calendar.startOfDay(for: e.timestamp)
             byDay[day, default: 0] += e.cost
         }
@@ -60,9 +61,8 @@ enum AnomalyDetector {
     /// Sum of `entries` cost falling on `now`'s calendar day.
     static func todayCost(entries: [UsageEntry], now: Date = Date(), calendar: Calendar = .current) -> Double {
         let start = calendar.startOfDay(for: now)
-        let end = calendar.date(byAdding: .day, value: 1, to: start) ?? now
         var sum = 0.0
-        for e in entries where e.timestamp >= start && e.timestamp < end {
+        for e in entries where e.timestamp >= start && e.timestamp <= now && e.cost.isFinite && e.cost > 0 {
             sum += e.cost
         }
         return sum
@@ -87,27 +87,6 @@ enum AnomalyDetector {
             reason = "today \(formatUSD(today)) within normal range (avg \(formatUSD(b.mean)))"
         }
         return Decision(isAnomaly: isAnomaly, todayCost: today, baseline: b, threshold: t, reason: reason)
-    }
-
-    /// Analyze and, if anomalous, push a `BudgetEvent(kind: .anomaly)` into the evaluator.
-    /// Returns the decision so callers can also log/display it.
-    @MainActor
-    @discardableResult
-    static func evaluate(entries: [UsageEntry], days: Int = 30, into evaluator: BudgetEvaluator, now: Date = Date()) -> Decision {
-        let decision = analyze(entries: entries, days: days, now: now)
-        if decision.isAnomaly {
-            let pct = decision.baseline.mean > 0
-                ? (decision.todayCost / decision.baseline.mean) * 100
-                : 0
-            evaluator.push(BudgetEvent(
-                budgetId: nil,
-                percent: pct,
-                kind: .anomaly,
-                timestamp: now,
-                note: decision.reason
-            ))
-        }
-        return decision
     }
 
     private static func formatUSD(_ v: Double) -> String {

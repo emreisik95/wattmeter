@@ -35,6 +35,20 @@ enum TrayDisplay: String, CaseIterable, Identifiable {
 
 @MainActor
 final class AppSettings: ObservableObject {
+    @Published var monitorStatus: Bool {
+        didSet {
+            UserDefaults.standard.set(monitorStatus, forKey: "app.monitorStatus")
+            if monitorStatus { ServiceStatusMonitor.defaultEngine.start() }
+            else { ServiceStatusMonitor.defaultEngine.stop() }
+        }
+    }
+    @Published var monitorPricing: Bool {
+        didSet {
+            UserDefaults.standard.set(monitorPricing, forKey: "app.monitorPricing")
+            if monitorPricing { PricingMonitor.defaultEngine.start() }
+            else { PricingMonitor.defaultEngine.stop() }
+        }
+    }
     @Published var trayDisplay: TrayDisplay {
         didSet { UserDefaults.standard.set(trayDisplay.rawValue, forKey: "app.trayDisplay") }
     }
@@ -52,13 +66,15 @@ final class AppSettings: ObservableObject {
     }
     @Published var launchAtLogin: Bool {
         didSet {
-            UserDefaults.standard.set(launchAtLogin, forKey: "app.launchAtLogin")
             LaunchAtLogin.isEnabled = launchAtLogin
+            launchAtLogin = LaunchAtLogin.isEnabled
         }
     }
 
     init() {
         let d = UserDefaults.standard
+        monitorStatus = d.bool(forKey: "app.monitorStatus")
+        monitorPricing = d.bool(forKey: "app.monitorPricing")
         let rawTray = d.string(forKey: "app.trayDisplay") ?? TrayDisplay.iconPct.rawValue
         self.trayDisplay = TrayDisplay(rawValue: rawTray) ?? .iconPct
         if d.object(forKey: "app.colorizeTray") == nil {
@@ -71,6 +87,6 @@ final class AppSettings: ObservableObject {
         let rawPlan = d.string(forKey: "app.plan") ?? Plan.max5x.rawValue
         self.plan = Plan(rawValue: rawPlan) ?? .max5x
         self.didOnboard = d.bool(forKey: "app.didOnboard")
-        self.launchAtLogin = d.bool(forKey: "app.launchAtLogin")
+        self.launchAtLogin = LaunchAtLogin.isEnabled
     }
 }

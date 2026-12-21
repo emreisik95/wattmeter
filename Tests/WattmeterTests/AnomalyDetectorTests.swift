@@ -66,8 +66,7 @@ final class AnomalyDetectorTests: XCTestCase {
         let decision = AnomalyDetector.analyze(entries: entries, days: 30, now: now, calendar: cal)
         XCTAssertFalse(decision.isAnomaly, "expected $15 not to trip threshold ≈ $17: \(decision.reason)")
         // Spike at $25 — over both ⇒ anomalous.
-        var entries2 = entries.dropLast() + [entry(daysAgo: 0, cost: 25.0, now: now)]
-        let _ = entries2.count
+        let entries2 = entries.dropLast() + [entry(daysAgo: 0, cost: 25.0, now: now)]
         let decision2 = AnomalyDetector.analyze(entries: Array(entries2), days: 30, now: now, calendar: cal)
         XCTAssertTrue(decision2.isAnomaly, "expected $25 to trip threshold: \(decision2.reason)")
     }
@@ -80,29 +79,13 @@ final class AnomalyDetectorTests: XCTestCase {
         XCTAssertFalse(decision.isAnomaly, "should not emit anomaly with empty baseline: \(decision.reason)")
     }
 
-    /// Verify evaluator integration: detector pushes BudgetEvent(kind: .anomaly) on spike.
-    @MainActor
-    func testPushesIntoBudgetEvaluator() async {
-        let now = cal.date(from: DateComponents(year: 2026, month: 5, day: 12, hour: 12))!
-        var entries: [UsageEntry] = []
-        for d in 1...30 { entries.append(entry(daysAgo: d, cost: 5.0, now: now)) }
-        entries.append(entry(daysAgo: 0, cost: 50.0, now: now))
-        let eval = BudgetEvaluator()
-        let decision = AnomalyDetector.evaluate(entries: entries, days: 30, into: eval, now: now)
-        XCTAssertTrue(decision.isAnomaly)
-        XCTAssertEqual(eval.lastEvents.count, 1)
-        XCTAssertEqual(eval.lastEvents.first?.kind, .anomaly)
-        XCTAssertNotNil(eval.lastEvents.first?.note)
-    }
-
-    @MainActor
-    func testNoPushWhenNotAnomalous() async {
-        let now = cal.date(from: DateComponents(year: 2026, month: 5, day: 12, hour: 12))!
-        var entries: [UsageEntry] = []
-        for d in 1...30 { entries.append(entry(daysAgo: d, cost: 5.0, now: now)) }
-        entries.append(entry(daysAgo: 0, cost: 6.0, now: now))
-        let eval = BudgetEvaluator()
-        _ = AnomalyDetector.evaluate(entries: entries, days: 30, into: eval, now: now)
-        XCTAssertEqual(eval.lastEvents.count, 0)
+    func testLearningPeriodAndFutureEntries() {
+        let now = Date()
+        let entries = [entry(daysAgo: 2, cost: 1, now: now), entry(daysAgo: 1, cost: 1, now: now),
+                       entry(daysAgo: 0, cost: 100, now: now), entry(daysAgo: -1, cost: 1000, now: now)]
+        let decision = AnomalyDetector.analyze(entries: entries, now: now, calendar: cal)
+        XCTAssertFalse(decision.isAnomaly)
+        XCTAssertEqual(decision.todayCost, 100)
+        XCTAssertEqual(decision.baseline.sampleDays, 2)
     }
 }

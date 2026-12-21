@@ -9,6 +9,7 @@ struct InsightsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 StandupCard(standup: s, compact: false)
+                AnomalyCard()
 
                 if s.requestCountToday == 0 {
                     HStack {

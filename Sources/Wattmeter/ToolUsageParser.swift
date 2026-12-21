@@ -7,7 +7,8 @@ struct ToolUsageRecord: Hashable {
     let phase: String          // "pre" | "post"
     let tool: String
     let filePath: String?      // best-effort extraction from raw payload
-    let tokens: Int            // best-effort; usually 0 — payload schema varies
+    let tokens: Int
+    var invocation: String? = nil
 }
 
 enum ToolUsageParser {
@@ -72,6 +73,8 @@ enum ToolUsageParser {
         let phase: String?
         let tool: String?
         let raw: String?
+        let filePath: String?
+        let invocation: String?
     }
 
     private struct RawPayload: Decodable {
@@ -112,13 +115,13 @@ enum ToolUsageParser {
             }
             return Date()
         }()
-        let filePath = extractFilePath(line.raw)
+        let filePath = line.filePath ?? extractFilePath(line.raw)
         return ToolUsageRecord(
             timestamp: timestamp,
             phase: phase,
             tool: toolName,
             filePath: filePath,
-            tokens: 0
+            tokens: 0, invocation: line.invocation
         )
     }
 

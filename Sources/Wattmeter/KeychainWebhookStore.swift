@@ -93,15 +93,8 @@ enum KeychainWebhookStore {
 
 /// Utility for log redaction. Webhook URLs must NEVER be printed in cleartext.
 enum WebhookRedaction {
-    /// Returns a redacted form of a webhook URL safe for logging.
-    /// e.g. "https://hooks.slack.com/services/T***/B***/***"
-    static func redact(_ url: String) -> String {
-        guard let parsed = URL(string: url), let host = parsed.host else { return "<redacted>" }
-        let scheme = parsed.scheme ?? "https"
-        let segments = parsed.pathComponents.filter { $0 != "/" }
-        // Keep only the first path segment; mask the rest.
-        let first = segments.first.map { "/\($0)" } ?? ""
-        let masked = segments.count > 1 ? "/***" : ""
-        return "\(scheme)://\(host)\(first)\(masked)"
+    static func redact(_ input: String) -> String {
+        guard let host = WebhookSender.endpoint(input)?.host else { return "<redacted>" }
+        return "https://\(host)/***"
     }
 }

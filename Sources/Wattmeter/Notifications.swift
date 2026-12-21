@@ -1,76 +1,89 @@
 import Foundation
 import UserNotifications
-import AppKit
+
+struct LimitThresholds {
+    private var windows: [LimitKind: LiveLimit] = [:]
+
+    /// Only an observed crossing fires. An initial reading, a new window or
+    /// missing data establishes a new baseline. A jump emits just the highest alert.
+    mutating func crossing(_ reading: LiveLimit) -> Int? {
+        guard reading.hasData else {
+            windows[reading.kind] = nil
+            return nil
+        }
+        let previous = windows.updateValue(reading, forKey: reading.kind)
+        guard let previous, previous.resetsAt == reading.resetsAt else { return nil }
+        if reading.percentage < previous.percentage {
+            // Don't re-arm on corrections or jitter in the same window.
+            if reading.resetsAt != nil || previous.percentage - reading.percentage < 5 {
+                windows[reading.kind] = previous
+            }
+            return nil
+        }
+        return [100, 80, 50].first { previous.percentage < Double($0) && reading.percentage >= Double($0) }
+    }
+}
 
 @MainActor
 final class NotificationManager: ObservableObject {
     static let shared = NotificationManager()
+    private var thresholds = LimitThresholds()
 
     @Published var enabled: Bool {
-        didSet { UserDefaults.standard.set(enabled, forKey: "notify.enabled") }
+        didSet {
+            reset()
+            permission(enabled, key: "notify.enabled")
+        }
     }
     @Published var soundOnExceed: Bool {
         didSet { UserDefaults.standard.set(soundOnExceed, forKey: "notify.soundOnExceed") }
     }
 
-    private var firedThresholds: [String: Int] = [:]
+    @Published var budgetAlerts: Bool {
+        didSet { permission(budgetAlerts, key: "notify.budget") }
+    }
+    @Published var anomalyAlerts: Bool {
+        didSet { permission(anomalyAlerts, key: "notify.anomaly") }
+    }
+    @Published private(set) var denied = false
+
+    private func permission(_ value: Bool, key: String) {
+        UserDefaults.standard.set(value, forKey: key)
+        guard value else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            Task { @MainActor in self.denied = !granted }
+        }
+    }
+
+    func notify(_ event: BudgetEvent) {
+        let anomaly = event.kind == .anomaly
+        guard anomaly ? anomalyAlerts : budgetAlerts else { return }
+        let content = UNMutableNotificationContent()
+        content.title = anomaly ? event.kind.title : "\(event.note ?? "Budget") · \(event.kind.title)"
+        content.body = anomaly ? (event.note ?? "") : String(format: "%.1f%% of estimated spending limit used.", event.percent * 100)
+        if soundOnExceed && event.kind == .exceeded { content.sound = .default }
+        let identifier = event.budgetId?.uuidString ?? "anomaly"
+        UNUserNotificationCenter.current().add(.init(identifier: "wattmeter.\(identifier)", content: content, trigger: nil),
+                                                withCompletionHandler: nil)
+    }
 
     init() {
-        let d = UserDefaults.standard
-        if d.object(forKey: "notify.enabled") == nil {
-            self.enabled = true
-        } else {
-            self.enabled = d.bool(forKey: "notify.enabled")
-        }
-        if d.object(forKey: "notify.soundOnExceed") == nil {
-            self.soundOnExceed = true
-        } else {
-            self.soundOnExceed = d.bool(forKey: "notify.soundOnExceed")
-        }
-        requestAuth()
+        budgetAlerts = UserDefaults.standard.bool(forKey: "notify.budget")
+        anomalyAlerts = UserDefaults.standard.bool(forKey: "notify.anomaly")
+        enabled = UserDefaults.standard.bool(forKey: "notify.enabled")
+        soundOnExceed = UserDefaults.standard.bool(forKey: "notify.soundOnExceed")
     }
 
-    func requestAuth() {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
-    }
+    func reset() { thresholds = LimitThresholds() }
 
-    /// Fire notification when crossing a threshold (50/80/100). Per-kind dedup.
-    func evaluate(kind: LimitKind, percentage: Double) {
-        guard enabled else { return }
-        let thresholds = [50, 80, 100]
-        let pct = Int(percentage.rounded())
-        let last = firedThresholds[kind.rawValue] ?? 0
-        // Reset dedup if percentage dropped (new window)
-        if pct < last - 5 {
-            firedThresholds[kind.rawValue] = 0
-        }
-        for t in thresholds where pct >= t && last < t {
-            send(title: "\(kind.title) limit \(t)%", body: bodyFor(kind: kind, pct: pct), critical: t >= 100)
-            firedThresholds[kind.rawValue] = t
-        }
-    }
-
-    private func bodyFor(kind: LimitKind, pct: Int) -> String {
-        if pct >= 100 { return "Limit reached. Wait for reset." }
-        if pct >= 80  { return "Nearing cap — \(pct)% used." }
-        return "\(pct)% used."
-    }
-
-    private func send(title: String, body: String, critical: Bool) {
+    func evaluate(_ reading: LiveLimit) {
+        guard enabled, let threshold = thresholds.crossing(reading) else { return }
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body  = body
-        if soundOnExceed && critical {
-            content.sound = .defaultCritical
-        } else if soundOnExceed {
-            content.sound = .default
-        }
-        let req = UNNotificationRequest(
-            identifier: UUID().uuidString,
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+        content.title = "\(reading.kind.title) limit \(threshold)%"
+        content.body = threshold == 100 ? "Limit reached. Wait for reset." : "\(Int(reading.percentage))% used."
+        if soundOnExceed && threshold == 100 { content.sound = .default }
+        let request = UNNotificationRequest(identifier: "wattmeter.\(reading.kind.rawValue)",
+                                            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 }

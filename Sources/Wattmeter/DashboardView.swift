@@ -30,6 +30,7 @@ enum DashTab: String, CaseIterable, Identifiable {
     case tools    = "Tools"
     case insights = "Insights"
     case limits   = "Limits"
+    case budgets  = "Budgets"
     var id: String { rawValue }
 
     var icon: String {
@@ -40,9 +41,12 @@ enum DashTab: String, CaseIterable, Identifiable {
         case .sessions: return "bubble.left.and.bubble.right.fill"
         case .tools:    return "wrench.and.screwdriver.fill"
         case .insights: return "sparkles"
+        case .budgets:  return "dollarsign.circle.fill"
         case .limits:   return "gauge.with.dots.needle.67percent"
         }
     }
+
+    var supportsFilters: Bool { self != .limits && self != .tools && self != .insights && self != .budgets }
 
     var shortcut: KeyEquivalent {
         switch self {
@@ -53,6 +57,7 @@ enum DashTab: String, CaseIterable, Identifiable {
         case .tools:    return "5"
         case .insights: return "6"
         case .limits:   return "7"
+        case .budgets:  return "8"
         }
     }
 
@@ -72,6 +77,7 @@ struct DashboardView: View {
     @State private var range: TimeRange = .week
     @State private var tab: DashTab = .overview
     @State private var showSettings = false
+    @State private var settingsPage = 0
     @State private var filterText = ""
     @State private var rangeFiltered: [UsageEntry] = []
     @State private var searchFiltered: [UsageEntry] = []
@@ -80,7 +86,6 @@ struct DashboardView: View {
     @State private var cachedByProject: [Aggregator.ProjectSlice] = []
     @State private var cachedBySession: [Aggregator.SessionSlice] = []
     @State private var cachedTopRequests: [UsageEntry] = []
-    @State private var cachedByDay: [Aggregator.DayBucket] = []
     @State private var debounceTask: Task<Void, Never>? = nil
 
     private func scheduleRecompute(immediate: Bool = false) {
@@ -108,6 +113,7 @@ struct DashboardView: View {
                 $0.model.lowercased().contains(needle)
                 || $0.project.lowercased().contains(needle)
                 || $0.sessionId.lowercased().contains(needle)
+                || $0.providerOrClaude.lowercased().contains(needle)
             }
         }
         searchFiltered = sf
@@ -116,7 +122,6 @@ struct DashboardView: View {
         cachedByProject = Aggregator.byProject(sf, top: 100)
         cachedBySession = Aggregator.bySession(sf, top: 200)
         cachedTopRequests = Aggregator.topRequests(sf, top: 20)
-        cachedByDay = Aggregator.byDay(sf)
     }
 
     var body: some View {
@@ -142,14 +147,16 @@ struct DashboardView: View {
             }
         }
         .onAppear { scheduleRecompute(immediate: true) }
+        .onChange(of: store.directory) { scheduleRecompute(immediate: true) }
         .onChange(of: store.entries.count) { scheduleRecompute() }
         .onChange(of: store.lastRefresh) { scheduleRecompute() }
         .onChange(of: range) { scheduleRecompute(immediate: true) }
         .onChange(of: filterText) { scheduleRecompute() }
         .sheet(isPresented: $showSettings) {
-            IntegrationSettingsView()
+            IntegrationSettingsView(page: settingsPage)
                 .environmentObject(limits)
                 .environmentObject(settings)
+                .environmentObject(ProfileManager.shared)
                 .tint(Theme.accent)
         }
         .background(
@@ -160,7 +167,7 @@ struct DashboardView: View {
                     Button("") { tab = t }
                         .keyboardShortcut(t.shortcut, modifiers: .command).hidden()
                 }
-                Button("") { showSettings = true }
+                Button("") { settingsPage = 0; showSettings = true }
                     .keyboardShortcut(",", modifiers: .command).hidden()
             }
         )
@@ -175,7 +182,22 @@ struct DashboardView: View {
                 Text("Wattmeter").font(.title2).bold()
                 DashboardChips()
                 Spacer()
-                if tab != .limits {
+                if limits.isConnected {
+                    ForEach(LimitKind.allCases) { kind in
+                        if limits.live(kind).hasData { limitChip(limits.live(kind)) }
+                    }
+                } else {
+                    Button {
+                        settingsPage = 1
+                        showSettings = true
+                    } label: {
+                        Label(limits.installed ? "Waiting for limits" : "Not connected", systemImage: "link.badge.plus")
+                            .font(.subheadline)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.orange)
+                }
+                if tab.supportsFilters {
                     Picker("Range", selection: $range) {
                         ForEach(TimeRange.allCases) { r in Text(r.rawValue).tag(r) }
                     }
@@ -184,6 +206,7 @@ struct DashboardView: View {
                     .frame(width: 220)
                 }
                 Button {
+                    settingsPage = 0
                     showSettings = true
                 } label: {
                     Image(systemName: "slider.horizontal.3")
@@ -203,10 +226,10 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 tabBar
             }
-            if tab != .limits {
+            if tab.supportsFilters {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.callout)
-                    TextField("Filter by model, project, or session…", text: $filterText)
+                    TextField("Filter by provider, model, project, or session…", text: $filterText)
                         .textFieldStyle(.plain)
                         .font(.callout)
                     if !filterText.isEmpty {
@@ -240,7 +263,7 @@ struct DashboardView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(
                         RoundedRectangle(cornerRadius: 7)
@@ -252,19 +275,7 @@ struct DashboardView: View {
                 .help(t.helpText)
             }
             Spacer()
-            if limits.isConnected {
-                limitChip(limits.live(.fiveHour))
-                limitChip(limits.live(.weekly))
-            } else {
-                Button {
-                    showSettings = true
-                } label: {
-                    Label("Not connected", systemImage: "link.badge.plus")
-                        .font(.subheadline)
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.orange)
-            }
+
         }
     }
 
@@ -303,9 +314,10 @@ struct DashboardView: View {
         case .models:   ModelsTab(entries: searchFiltered, byModel: cachedByModel, storeEmpty: store.entries.isEmpty)
         case .projects: ProjectsTab(entries: searchFiltered, byProject: cachedByProject, storeEmpty: store.entries.isEmpty)
         case .sessions: SessionsTab(entries: searchFiltered, bySession: cachedBySession, storeEmpty: store.entries.isEmpty)
+        case .budgets:  BudgetsView()
         case .tools:    ToolBreakdownView()
         case .insights: InsightsView()
-        case .limits:   LimitsTab(entries: store.entries)
+        case .limits:   LimitsTab(entries: store.entries.filter { $0.providerOrClaude == ProviderID.claude })
         }
     }
 
@@ -337,19 +349,21 @@ struct DashboardView: View {
                 }
             }
             Spacer()
-            if !rangeFiltered.isEmpty {
+            if tab.supportsFilters && !rangeFiltered.isEmpty {
                 Text("\(searchFiltered.count) of \(rangeFiltered.count) requests")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             Spacer()
-            Button {
-                Export.saveCSV(entries: searchFiltered)
-            } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
-                    .font(.subheadline)
+            if tab.supportsFilters {
+                Button {
+                    Export.saveCSV(entries: searchFiltered)
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
             Button("Quit") { NSApp.terminate(nil) }
                 .buttonStyle(.borderless)
                 .font(.subheadline)
@@ -415,10 +429,11 @@ private struct PricingChangeBanner: View {
 /// integration — kept in a thin wrapper so the rest of the header compiles
 /// even if either is replaced later.
 private struct DashboardChips: View {
+    @EnvironmentObject var settings: AppSettings
     var body: some View {
         HStack(spacing: 6) {
             ProfileChip()
-            ServiceStatusBadge()
+            if settings.monitorStatus { ServiceStatusBadge() }
         }
     }
 }
@@ -441,6 +456,11 @@ private struct OverviewTab: View {
             VStack(alignment: .leading, spacing: 14) {
                 StandupCard(standup: standup, compact: true)
                 summaryRow(s)
+                if s.unpricedCount > 0 {
+                    Text("Cost excludes \(s.unpricedCount) requests without model pricing. Their tokens are included.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Section(header: sectionHeader(hourly ? "Cost over time (hourly)" : "Cost over time", icon: "chart.line.uptrend.xyaxis")) {
                     CostOverTimeChart(entries: entries, hourly: hourly).frame(height: 160)
                 }
@@ -480,7 +500,7 @@ private struct OverviewTab: View {
 
     private func summaryRow(_ s: Aggregator.Summary) -> some View {
         HStack(spacing: 8) {
-            StatCard(title: "Cost", value: usd(s.cost), accent: Theme.accent)
+            StatCard(title: "Est. cost", value: usd(s.cost), accent: Theme.accent)
                 .help("API-equivalent cost of all requests in range")
             StatCard(title: "Input", value: shortNum(s.inputTokens), accent: .primary)
                 .help("Fresh input tokens (not served from cache)")
@@ -489,7 +509,7 @@ private struct OverviewTab: View {
             StatCard(title: "Cache write", value: shortNum(s.cacheWriteTokens), accent: .primary)
                 .help("Tokens written into the prompt cache (billed at a premium)")
             StatCard(title: "Cache read", value: shortNum(s.cacheReadTokens), accent: .primary)
-                .help("Tokens served from the prompt cache (billed at ~10% of input)")
+                .help("Tokens served from the prompt cache")
             StatCard(title: "Cache savings", value: usd(s.cacheSavings), accent: .green)
                 .help("What cache reads would have cost as fresh input, minus what they actually cost")
         }
@@ -612,6 +632,7 @@ private struct ModelsTab: View {
 
     var body: some View {
         let data = byModel
+        let grouped = Dictionary(grouping: entries) { Aggregator.shortModel($0.model) }
         let total = data.reduce(0.0) { $0 + $1.cost }
         ScrollView {
             VStack(spacing: 0) {
@@ -628,7 +649,7 @@ private struct ModelsTab: View {
                             iconColor: modelColor(d.model),
                             cost: d.cost,
                             fraction: total > 0 ? d.cost / total : 0,
-                            entries: entries.filter { Aggregator.shortModel($0.model) == d.model }
+                            entries: grouped[d.model] ?? []
                         )
                         Divider()
                     }
@@ -661,10 +682,10 @@ private struct WhatIfCard: View {
     let entries: [UsageEntry]
 
     private static let candidates: [(label: String, model: String)] = [
-        ("Fable 5",    "claude-fable-5"),
-        ("Opus 4.7",   "claude-opus-4-7"),
-        ("Sonnet 4.6", "claude-sonnet-4-6"),
-        ("Haiku 4.5",  "claude-haiku-4-5"),
+        ("Fable 5.2",    "claude-fable-5-2"),
+        ("Opus 5.5",   "claude-opus-5-5"),
+        ("Sonnet 5.5", "claude-sonnet-5-5"),
+        ("Haiku 5.5",  "claude-haiku-5-5"),
     ]
 
     var body: some View {
@@ -710,7 +731,8 @@ private struct ProjectsTab: View {
 
     var body: some View {
         let data = byProject
-        let total = data.reduce(0.0) { $0 + $1.cost }
+        let grouped = Dictionary(grouping: entries, by: \.project)
+        let total = entries.reduce(0.0) { $0 + $1.cost }
         ScrollView {
             VStack(spacing: 0) {
                 if data.isEmpty {
@@ -724,7 +746,7 @@ private struct ProjectsTab: View {
                             iconColor: .secondary,
                             cost: d.cost,
                             fraction: total > 0 ? d.cost / total : 0,
-                            entries: entries.filter { $0.project == d.project }
+                            entries: grouped[d.project] ?? []
                         )
                         Divider()
                     }
@@ -746,9 +768,10 @@ private struct SessionsTab: View {
 
     var body: some View {
         let sessions = bySession
-        let total = sessions.reduce(0.0) { $0 + $1.cost }
+        let replayable = Set(entries.lazy.filter { $0.providerOrClaude == ProviderID.claude }.map(\.sessionId))
+        let total = entries.reduce(0.0) { $0 + $1.cost }
         ScrollView {
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 if sessions.isEmpty {
                     EmptyHint(text: storeEmpty ? noLogsHint : "No sessions in range — try a wider range or clear the filter")
                         .padding(40)
@@ -762,7 +785,7 @@ private struct SessionsTab: View {
                                     session: s,
                                     fraction: total > 0 ? s.cost / total : 0,
                                     expanded: expanded == s.sessionId,
-                                    onReplay: { replaySessionId = s.sessionId }
+                                    onReplay: replayable.contains(s.sessionId) ? { replaySessionId = s.sessionId } : nil
                                 )
                             }
                             .buttonStyle(.plain)
@@ -793,7 +816,7 @@ private struct SessionRow: View {
     let session: Aggregator.SessionSlice
     let fraction: Double
     let expanded: Bool
-    let onReplay: () -> Void
+    let onReplay: (() -> Void)?
     @State private var title: String?
 
     var body: some View {
@@ -825,14 +848,12 @@ private struct SessionRow: View {
                 }
             }
             Spacer()
-            Button {
-                onReplay()
-            } label: {
-                Image(systemName: "play.rectangle.fill")
+            if let onReplay {
+                Button(action: onReplay) { Image(systemName: "play.rectangle.fill") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(Theme.accent)
+                    .help("Replay session transcript")
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(Theme.accent)
-            .help("Replay session transcript")
             Text(String(format: "$%.2f", session.cost))
                 .font(.title3).bold().monospacedDigit().foregroundStyle(Theme.accent)
             Text(String(format: "%.0f%%", fraction * 100))
@@ -899,9 +920,11 @@ private struct LimitsTab: View {
                     NotConnectedCard()
                 } else {
                     ForEach(LimitKind.allCases) { kind in
-                        LimitCard(live: limits.live(kind), plan: settings.plan, entries: entries)
+                        if limits.live(kind).hasData {
+                            LimitCard(live: limits.live(kind), plan: settings.plan, entries: entries)
+                        }
                     }
-                    ContextCard(percentage: limits.contextPercentage)
+                    if let context = limits.contextPercentage { ContextCard(percentage: context) }
                     if let mod = limits.lastUpdated {
                         Text("Live data updated \(rel(mod))")
                             .font(.subheadline).foregroundStyle(.tertiary)
@@ -1013,10 +1036,12 @@ private struct NotConnectedCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "link.badge.plus").foregroundStyle(.orange)
-                Text("Not connected to Claude limits").font(.headline)
+                Text(limits.installed ? "Waiting for Claude limits" : "Not connected to Claude limits").font(.headline)
                 Spacer()
             }
-            Text("Wattmeter shows real 5-hour and weekly limits straight from Claude Code. Connect once — it patches your statusLine to write the JSON to `~/.claude/rate_limits.json` after every prompt.")
+            Text(limits.installed
+                 ? "Send a prompt in Claude Code. Limits appear when Claude supplies a current usage window."
+                 : "Connect to save usage percentages and reset times locally. Wattmeter keeps your existing status line and adds no terminal output.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button {
@@ -1024,9 +1049,7 @@ private struct NotConnectedCard: View {
                     switch r {
                     case .installed:        msg = "Connected. Send a Claude prompt to populate."
                     case .alreadyInstalled: msg = "Already installed. File appears after next prompt."
-                    case .settingsMissing:  msg = "~/.claude/settings.json not found."
-                    case .noStatusLine:     msg = "Force-installed default statusLine."
-                    case .patchFailed:      msg = "Write failed (permissions?)."
+                    case .patchFailed:      msg = "Could not safely update settings.json. Check its format and permissions."
                     }
                     limits.load()
                 } label: {
@@ -1104,18 +1127,18 @@ private struct LimitCard: View {
                     Text("No reset info").font(.subheadline).foregroundStyle(.tertiary)
                 }
                 Spacer()
-                if forecast.willExceed {
-                    Label("Will exceed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.subheadline).foregroundStyle(.red)
-                } else if live.exceeded {
+                if live.exceeded {
                     Label("Limit reached", systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline).foregroundStyle(.red)
+                } else if forecast.willExceed {
+                    Label("May reach limit", systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline).foregroundStyle(.red)
                 } else if live.nearing {
                     Label("Nearing limit", systemImage: "exclamationmark.circle")
                         .font(.subheadline).foregroundStyle(.orange)
                 }
             }
-            if forecast.costPerHour > 0 {
+            if forecast.costPerHour > 0 && ceiling > 0 && live.resetsAt != nil {
                 HStack(spacing: 12) {
                     Text(String(format: "Burn: $%.2f/h", forecast.costPerHour))
                         .font(.subheadline).foregroundStyle(.tertiary).monospacedDigit()
@@ -1488,6 +1511,14 @@ private func resetShort(_ d: Date, kind: LimitKind) -> String {
 // MARK: - Integration settings sheet
 
 struct IntegrationSettingsView: View {
+    @ObservedObject private var notifications = NotificationManager.shared
+    @State private var page: Int
+
+    init(page: Int = 0) {
+        _page = State(initialValue: page)
+    }
+
+    @State private var checkUpdates = UpdaterBridge.shared.controller.updater.automaticallyChecksForUpdates
     @EnvironmentObject var limits: LimitsConfig
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) var dismiss
@@ -1502,8 +1533,47 @@ struct IntegrationSettingsView: View {
                 Spacer()
             }
 
-            statusRow
+            Picker("Settings", selection: $page) {
+                Text("General").tag(0)
+                Text("Claude").tag(1)
+                Text("Profiles").tag(2)
+                Text("Network").tag(3)
+            }.pickerStyle(.segmented).labelsHidden()
 
+            Group {
+                switch page {
+                case 1: integration
+                case 2: ProfilesView()
+                case 3: network
+                default: general
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 510, height: 540)
+    }
+
+    private var network: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Optional network checks").font(.headline)
+            Text("Usage logs stay on this Mac. These checks fetch public data without sending your transcripts.")
+                .font(.callout).foregroundStyle(.secondary)
+            Toggle("Check for app updates on GitHub", isOn: $checkUpdates)
+                .onChange(of: checkUpdates) {
+                    UpdaterBridge.shared.controller.updater.automaticallyChecksForUpdates = checkUpdates
+                }
+            Toggle("Check Anthropic service status every 5 minutes", isOn: $settings.monitorStatus)
+            Toggle("Check model prices on GitHub daily", isOn: $settings.monitorPricing)
+        }
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 Label("Percent display", systemImage: "percent")
                     .font(.callout).bold().foregroundStyle(.secondary)
@@ -1536,14 +1606,10 @@ struct IntegrationSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label("Notifications", systemImage: "bell.fill")
                     .font(.callout).bold().foregroundStyle(.secondary)
-                Toggle("Notify on 50/80/100% thresholds", isOn: Binding(
-                    get: { NotificationManager.shared.enabled },
-                    set: { NotificationManager.shared.enabled = $0 }
-                )).font(.callout)
-                Toggle("Sound on limit reached", isOn: Binding(
-                    get: { NotificationManager.shared.soundOnExceed },
-                    set: { NotificationManager.shared.soundOnExceed = $0 }
-                )).font(.callout)
+                Toggle("Notify when usage crosses 50%, 80% or 100%", isOn: $notifications.enabled)
+                    .font(.callout)
+                Toggle("Sound at 100%", isOn: $notifications.soundOnExceed)
+                    .font(.callout).disabled(!notifications.enabled && !notifications.budgetAlerts)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1552,16 +1618,24 @@ struct IntegrationSettingsView: View {
                 Toggle("Launch at login", isOn: $settings.launchAtLogin).font(.callout)
             }
 
+        }
+    }
+
+    private var integration: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            statusRow
+            Text("Live usage limits").font(.headline)
+            Text("Wattmeter uses jq to save only usage percentages and reset times. Your existing status line keeps working. Wattmeter adds no terminal output.")
+                .font(.callout).foregroundStyle(.secondary)
+            Text(limits.settingsURL.path).font(.caption).textSelection(.enabled)
             HStack(spacing: 10) {
                 Button {
                     let r = limits.installStatusLineIntegration()
                     isError = false
                     switch r {
-                    case .installed:        msg = "Installed. Backup saved next to settings.json. Send a Claude prompt to populate."
+                    case .installed:        msg = "Connected. Send a prompt in Claude Code to update limits."
                     case .alreadyInstalled: msg = "Already installed."
-                    case .settingsMissing:  msg = "Created settings.json with default statusLine."
-                    case .noStatusLine:     msg = "Force-installed default statusLine."
-                    case .patchFailed:      msg = "Write failed (permissions?)."; isError = true
+                    case .patchFailed:      msg = "Could not safely update settings.json. Check its format and permissions."; isError = true
                     }
                     limits.load()
                 } label: {
@@ -1580,20 +1654,15 @@ struct IntegrationSettingsView: View {
                     }
                     limits.load()
                 } label: {
-                    Label("Uninstall", systemImage: "link.badge.plus")
+                    Label("Uninstall", systemImage: "link.badge.minus")
                 }
-
-                Spacer()
-                Button("Close") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                .disabled(!limits.installed)
             }
-
-            if let m = msg {
-                Text(m).font(.callout).foregroundStyle(isError ? .red : .secondary)
+            if let msg {
+                Text(msg).font(.callout).foregroundStyle(isError ? .red : .secondary)
             }
         }
-        .padding(20)
-        .frame(width: 480)
+        .onChange(of: limits.settingsURL) { msg = nil }
     }
 
     private var statusRow: some View {
@@ -1601,7 +1670,7 @@ struct IntegrationSettingsView: View {
             Circle()
                 .fill(limits.isConnected ? Color.green : Color.orange)
                 .frame(width: 8, height: 8)
-            Text(limits.isConnected ? "Connected — receiving live data" : (limits.fileMissing ? "No rate_limits.json yet" : "Waiting for data"))
+            Text(limits.isConnected ? "Limits available" : (limits.installed ? "Waiting for limits" : "Not connected"))
                 .font(.callout).bold()
             Spacer()
             if let d = limits.lastUpdated {
@@ -1632,9 +1701,9 @@ private struct OnboardingOverlay: View {
                     .font(.title3).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 VStack(alignment: .leading, spacing: 8) {
-                    bullet("Live limits read from Claude statusLine", "gauge.with.dots.needle.67percent")
+                    bullet("Live limits without extra terminal output", "gauge.with.dots.needle.67percent")
                     bullet("Cost breakdown by model, project, session", "chart.bar.fill")
-                    bullet("Threshold notifications + burn-rate forecast", "bell.fill")
+                    bullet("Optional alerts and burn-rate forecasts", "bell.fill")
                     bullet("Heatmap, sparklines, CSV export", "square.grid.3x3.fill")
                 }
                 .padding(.horizontal)
@@ -1642,7 +1711,7 @@ private struct OnboardingOverlay: View {
                     Button {
                         let r = limits.installStatusLineIntegration()
                         switch r {
-                        case .installed, .alreadyInstalled, .noStatusLine, .settingsMissing:
+                        case .installed, .alreadyInstalled:
                             msg = "Connected — send a Claude prompt to populate."
                             settings.didOnboard = true
                         case .patchFailed:

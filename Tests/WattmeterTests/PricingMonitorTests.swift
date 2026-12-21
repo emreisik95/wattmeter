@@ -3,6 +3,25 @@ import XCTest
 
 @MainActor
 final class PricingMonitorTests: XCTestCase {
+    override func tearDown() {
+        PricingTable.shared.setTable(PricingLoader.loadBundledSeed().rows)
+    }
+
+    func testLongPromptsAndCachedCodexRepricing() {
+        PricingTable.shared.setTable(PricingLoader.loadBundledSeed().rows)
+        let entry = UsageEntry(id: "m", timestamp: Date(), model: "gpt-6.3-astra", project: "p", sessionId: "s",
+            inputTokens: 2000, outputTokens: 1000, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 270000, cost: 0, provider: "codex")
+        XCTAssertEqual(Pricing.repriced([entry])[0].cost, 0.164, accuracy: 0.000001)
+        let usage = TranscriptUsage(input_tokens: 2001, output_tokens: 1000, cache_creation_input_tokens: nil,
+                                    cache_read_input_tokens: 270000, cache_creation: nil)
+        XCTAssertEqual(Pricing.cost(usage: usage, model: entry.model), 0.308016, accuracy: 0.000001)
+        XCTAssertEqual(Pricing.price(for: "claude-opus-5-5[1m]").cacheReadPerMTok, 0.2)
+        XCTAssertEqual(Pricing.price(for: "claude-opus-4-7-20260416").inputPerMTok, 5)
+        let haiku = Pricing.price(for: "claude-haiku-5-5")
+        XCTAssertEqual(haiku.rates(promptTokens: 100000).inputPerMTok, 0.1)
+        XCTAssertEqual(haiku.rates(promptTokens: 100001).inputPerMTok, 0.5)
+    }
+
 
     func test_diff_identifies_changed_models() {
         let old = PricingDocument(version: 1, updated: nil, models: [
@@ -134,7 +153,7 @@ final class PricingMonitorTests: XCTestCase {
     }
 
     func test_fable_static_fallback_when_table_empty() {
-        PricingTable.shared.setTable([])
+        PricingTable.shared.setTable([:])
         defer { PricingTable.shared.setTable(PricingLoader.defaultDocument.rows) }
 
         let p = Pricing.price(for: "claude-fable-5")

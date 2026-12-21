@@ -1,201 +1,343 @@
 import Foundation
 
-/// Sidecar state for `BudgetEvaluator` threshold tracking.
-///
-/// FrozenAPI declares `BudgetEvaluator` as a `final class`, so we can't add
-/// stored properties via extension. The dedup state (per-budget last-fired
-/// threshold, per-window epoch) is parked here and looked up by budget id.
-@MainActor
-final class BudgetEvaluatorState {
-    static let shared = BudgetEvaluatorState()
-
-    /// Maps budget id → (windowKey, highestKindFired).
-    /// `windowKey` is the start of the active window (daily=startOfDay,
-    /// weekly=startOfWeek, session= "session"+a launch-scoped UUID). When the
-    /// window key changes, the threshold tracker resets to allow fresh fires.
-    private var fired: [UUID: (windowKey: String, highest: Int)] = [:]
-
-    private let launchKey: String = UUID().uuidString
-
-    private init() {}
-
-    /// Returns the kinds that should be fired now given a new percentage and
-    /// the budget's window. Idempotent: a threshold already crossed inside the
-    /// same window will not re-fire.
-    func kindsToFire(budget: Budget, percent: Double, now: Date = Date(), calendar: Calendar = .current) -> [BudgetEvent.Kind] {
-        let windowKey = windowKey(for: budget.window, now: now, calendar: calendar)
-        let pct = percent * 100.0
-
-        // Reset tracker if window rolled.
-        if let prev = fired[budget.id], prev.windowKey != windowKey {
-            fired[budget.id] = (windowKey, 0)
-        }
-        let prevHighest = fired[budget.id]?.highest ?? 0
-
-        // Order: 50, 75, 90, exceeded(100).
-        let ladder: [(threshold: Double, level: Int, kind: BudgetEvent.Kind)] = [
-            (50,  50,  .crossed50),
-            (75,  75,  .crossed75),
-            (90,  90,  .crossed90),
-            (100, 100, .exceeded)
-        ]
-
-        var out: [BudgetEvent.Kind] = []
-        var highest = prevHighest
-        for step in ladder where pct >= step.threshold && prevHighest < step.level {
-            out.append(step.kind)
-            highest = step.level
-        }
-        if highest != prevHighest {
-            fired[budget.id] = (windowKey, highest)
-        }
-        return out
+extension Budget {
+    func matches(_ entry: UsageEntry) -> Bool {
+        (project == nil || project == entry.project) && (model == nil || model == entry.model)
     }
 
-    func reset(budgetId: UUID) {
-        fired.removeValue(forKey: budgetId)
+    static func amount(_ text: String) -> Double? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard value.range(of: #"^[0-9]+(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil,
+              let number = Double(value), number.isFinite, number > 0 else { return nil }
+        return number
     }
+}
 
-    func resetAll() { fired.removeAll() }
-
-    func windowKey(for window: BudgetWindow, now: Date, calendar: Calendar) -> String {
-        switch window {
-        case .daily:
-            let d = calendar.startOfDay(for: now)
-            return "d:\(Int(d.timeIntervalSince1970))"
+extension BudgetWindow {
+    func start(at now: Date, calendar: Calendar) -> Date {
+        switch self {
+        case .daily: return calendar.startOfDay(for: now)
         case .weekly:
-            var cal = calendar
-            cal.firstWeekday = 2 // Monday
-            let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)
-            if let start = cal.date(from: comps) {
-                return "w:\(Int(start.timeIntervalSince1970))"
-            }
-            return "w:\(Int(now.timeIntervalSince1970))"
-        case .session:
-            return "s:\(launchKey)"
+            var monday = calendar
+            monday.firstWeekday = 2
+            return monday.dateInterval(of: .weekOfYear, for: now)?.start ?? now
+        case .session: return now.addingTimeInterval(-5 * 3600)
+        }
+    }
+
+    func reset(at now: Date, calendar: Calendar) -> Date? {
+        guard self != .session else { return nil }
+        return calendar.date(byAdding: .day, value: self == .daily ? 1 : 7, to: start(at: now, calendar: calendar))
+    }
+}
+
+extension BudgetEvent.Kind {
+    var title: String {
+        switch self {
+        case .crossed50: return "50% reached"
+        case .crossed75: return "75% reached"
+        case .crossed90: return "90% reached"
+        case .exceeded: return "Budget reached"
+        case .anomaly: return "Unusual spending"
         }
     }
 }
 
-extension BudgetEvaluator {
-    /// Path for the hard-cap breach sentinel consumed by the (out-of-scope-B)
-    /// SessionStart hook. Atomic-written when a hard-cap budget hits .exceeded.
-    static var hardCapSentinelURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/wattmeter_budget.json")
-    }
+enum WebhookChange {
+    case keep, remove, replace(String)
+}
 
-    /// Computes the spend that should count against a budget's window.
-    static func spend(entries: [UsageEntry], window: BudgetWindow, now: Date = Date(), calendar: Calendar = .current) -> Double {
-        let range: DateInterval
-        switch window {
-        case .daily:
-            let start = calendar.startOfDay(for: now)
-            range = DateInterval(start: start, duration: 86_400)
-        case .weekly:
-            var cal = calendar
-            cal.firstWeekday = 2
-            let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now)
-            let start = cal.date(from: comps) ?? now
-            range = DateInterval(start: start, duration: 7 * 86_400)
-        case .session:
-            // Session window: spend over the trailing 5 hours (matches Claude's
-            // 5h rate-limit window). The lead session may refine this.
-            range = DateInterval(start: now.addingTimeInterval(-5 * 3600), end: now)
+@MainActor
+final class BudgetEvaluator: ObservableObject {
+    @Published private(set) var document = BudgetDocument()
+    @Published private(set) var spending: [UUID: Double] = [:]
+    @Published private(set) var analysis: AnomalyDetector.Decision?
+    @Published private(set) var directory: URL?
+    @Published private var sending: Set<UUID> = []
+    func deliveryStatus(_ id: UUID) -> String? {
+        if sending.contains(id) { return "Sending…" }
+        switch document.deliveries[id.uuidString]?.status {
+        case .pending: return "Unconfirmed"
+        case .delivered: return "Delivered"
+        case .failed: return "Failed"
+        case nil: return nil
         }
-        return entries
-            .filter { range.contains($0.timestamp) }
-            .reduce(0) { $0 + $1.cost }
+    }
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var ready = false
+    @Published private(set) var missingPrices = false
+    var budgets: [Budget] { document.budgets }
+    var lastEvents: [BudgetEvent] { document.events }
+    private let secrets: WebhookSecrets
+    private let sender: WebhookSender
+    private let notify: (BudgetEvent) -> Void
+    private let base: URL?
+    private var store: BudgetStore?
+    private var recent: [UsageEntry] = []
+    private var revision = 0
+    private var refreshInterval: TimeInterval = 60
+    private var hook: BudgetHook? { directory.map { BudgetHook(directory: $0) } }
+
+    init(base: URL? = nil, secrets: WebhookSecrets = SystemWebhookSecrets(),
+         sender: WebhookSender = WebhookSender(), notify: @escaping (BudgetEvent) -> Void = { _ in }) {
+        self.base = base
+        self.secrets = secrets
+        self.sender = sender
+        self.notify = notify
     }
 
-    /// Pure evaluation step: given entries + budgets, returns the events that
-    /// should fire now. Used by tests and by `evaluateAndDispatch`.
-    func computeEvents(entries: [UsageEntry], budgets: [Budget], now: Date = Date(), calendar: Calendar = .current) -> [BudgetEvent] {
-        var out: [BudgetEvent] = []
+    func activate(_ dir: URL) {
+        guard directory?.standardizedFileURL.path != dir.standardizedFileURL.path else { return }
+        if budgets.contains(where: \.hardCap) { try? hook?.update(until: nil) }
+        revision += 1
+        directory = dir
+        document = BudgetDocument()
+        analysis = nil
+        spending = [:]
+        recent = []
+        sending = []
+        ready = false
+        missingPrices = false
+        errorMessage = nil
+        let source = BudgetStore(directory: dir, base: base)
+        store = source
+        do { document = try source.load() }
+        catch {
+            store = nil
+            errorMessage = BudgetError.unreadable.rawValue
+        }
+    }
+
+    func deactivate() {
+        if budgets.contains(where: \.hardCap) { try? hook?.update(until: nil) }
+    }
+
+    /// Only complete scans enter this path. Never alert on streaming previews.
+    func evaluate(_ entries: [UsageEntry], directory: URL, interval: TimeInterval = 60,
+                  now: Date = Date(), calendar: Calendar = .current) async {
+        guard directory.standardizedFileURL.path == self.directory?.standardizedFileURL.path, store != nil else { return }
+        revision += 1
+        let token = revision
+        let result = await Task.detached(priority: .utility) {
+            let start = min(BudgetWindow.weekly.start(at: now, calendar: calendar),
+                            BudgetWindow.session.start(at: now, calendar: calendar))
+            let recent = entries.filter { $0.timestamp >= start && $0.timestamp <= now }
+            return (recent, AnomalyDetector.analyze(entries: entries, now: now, calendar: calendar))
+        }.value
+        guard token == revision else { return }
+        recent = result.0
+        refreshInterval = interval
+        missingPrices = recent.contains { $0.totalTokens > 0 && $0.cost == 0 }
+        analysis = result.1
+        ready = true
+        recalculate(now: now, calendar: calendar)
+    }
+
+    nonisolated static func spend(entries: [UsageEntry], window: BudgetWindow, now: Date = Date(),
+                                  calendar: Calendar = .current, budget: Budget? = nil) -> Double {
+        let start = window.start(at: now, calendar: calendar)
+        return entries.reduce(0) { amount, entry in
+            guard entry.timestamp >= start, entry.timestamp <= now,
+                  entry.cost.isFinite, entry.cost > 0, budget?.matches(entry) != false else { return amount }
+            return amount + entry.cost
+        }
+    }
+
+    /// Seed new and edited budgets silently. For a jump across several levels
+    /// retain only the highest. A rolling window re-arms when spend falls.
+    static func crossing(_ budget: Budget, spent: Double, now: Date, calendar: Calendar,
+                         checkpoints: inout [String: BudgetDocument.Checkpoint]) -> BudgetEvent? {
+        let key = budget.id.uuidString
+        let start = budget.window == .session ? Date.distantPast : budget.window.start(at: now, calendar: calendar)
+        let prior = checkpoints[key]
+        let pct = spent / budget.amountUSD
+        let levels: [(Int, BudgetEvent.Kind)] = [(100, .exceeded), (90, .crossed90), (75, .crossed75), (50, .crossed50)]
+        let highest = levels.first { pct + 1e-12 >= Double($0.0) / 100 }
+        let current = highest?.0 ?? 0
+        let previous = prior?.start == start ? (prior?.level ?? 0) : 0
+        let level = budget.window == .session ? current : max(previous, current)
+        checkpoints[key] = .init(start: start, level: level)
+        guard prior != nil, current > previous, let highest else { return nil }
+        return BudgetEvent(budgetId: budget.id, percent: pct, kind: highest.1, timestamp: now, note: budget.label)
+    }
+
+    private func recalculate(now: Date, calendar: Calendar) {
+        guard ready, let store else { return }
+        var next = document
+        var events: [BudgetEvent] = []
+        var totals: [UUID: Double] = [:]
+        var blockUntil: Date?
         for b in budgets {
-            let spent = Self.spend(entries: entries, window: b.window, now: now, calendar: calendar)
-            let pct = b.amountUSD > 0 ? spent / b.amountUSD : 0
-            let kinds = BudgetEvaluatorState.shared.kindsToFire(budget: b, percent: pct, now: now, calendar: calendar)
-            for k in kinds {
-                out.append(BudgetEvent(budgetId: b.id, percent: pct, kind: k, timestamp: now,
-                                       note: "\(b.label) (\(b.window.rawValue))"))
+            let cost = Self.spend(entries: recent, window: b.window, now: now, calendar: calendar, budget: b)
+            totals[b.id] = cost
+            if let event = Self.crossing(b, spent: cost, now: now, calendar: calendar, checkpoints: &next.checkpoints) {
+                events.append(event)
+            }
+            if b.hardCap && cost / b.amountUSD + 1e-12 >= 1 {
+                let lease = now.addingTimeInterval(max(120, refreshInterval * 2 + 30))
+                let expiry = b.window.reset(at: now, calendar: calendar) ?? rollingExpiry(b, cost: cost, now: now)
+                blockUntil = max(blockUntil ?? now, min(lease, expiry))
             }
         }
-        return out
-    }
-
-    /// Full pipeline: evaluate, push events, write the hard-cap sentinel on
-    /// .exceeded, and fire the configured webhook (when present).
-    func evaluateAndDispatch(entries: [UsageEntry],
-                             budgets: [Budget],
-                             webhookSender: WebhookSender = WebhookSender(),
-                             now: Date = Date(),
-                             calendar: Calendar = .current) async {
-        let events = computeEvents(entries: entries, budgets: budgets, now: now, calendar: calendar)
-        let byId: [UUID: Budget] = Dictionary(uniqueKeysWithValues: budgets.map { ($0.id, $0) })
-
-        for ev in events {
-            push(ev)
-            guard ev.kind == .exceeded, let bid = ev.budgetId, let b = byId[bid] else { continue }
-
-            if b.hardCap {
-                Self.writeHardCapSentinel(budget: b)
-            }
-
-            if let ref = b.webhookKeychainRef {
-                let payload = WebhookSender.budgetExceededPayload(budget: b, percent: ev.percent)
-                do {
-                    _ = try await webhookSender.send(payload, keychainRef: ref)
-                } catch {
-                    // Errors are logged inside WebhookSender (with URL redaction).
-                }
-            }
+        spending = totals
+        if let analysis, let event = Self.anomalyEvent(analysis, document: &next, now: now, calendar: calendar) {
+            events.append(event)
         }
-    }
-
-    /// Atomic-write `{breached:true, budget:"<id>"}` to the sentinel path.
-    /// SessionStart hook install is out of scope for Teammate B.
-    /// TODO(lead): wire a SessionStart hook that reads this file and exits
-    /// non-zero when `breached == true`.
-    static func writeHardCapSentinel(budget: Budget) {
-        struct Sentinel: Codable {
-            let breached: Bool
-            let budget: String
-            let label: String
-            let amountUSD: Double
-            let window: String
-            let breachedAt: Date
+        next.events = Array((next.events + events).suffix(100))
+        let retained = Set(next.events.map { $0.id.uuidString })
+        next.deliveries = next.deliveries.filter { retained.contains($0.key) }
+        for event in events {
+            guard let ref = reference(for: event) else { continue }
+            let payload: WebhookPayload
+            if event.kind == .anomaly {
+                payload = .init(text: "Wattmeter · Unusual spending. " + (event.note ?? ""))
+            } else if let budget = budgets.first(where: { $0.id == event.budgetId }) {
+                payload = WebhookSender.budgetExceededPayload(budget: budget, percent: event.percent)
+            } else { continue }
+            next.deliveries[event.id.uuidString] = .init(ref: ref, payload: payload, status: .pending)
         }
-        let s = Sentinel(
-            breached: true,
-            budget: budget.id.uuidString,
-            label: budget.label,
-            amountUSD: budget.amountUSD,
-            window: budget.window.rawValue,
-            breachedAt: Date()
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(s) else { return }
-
-        let url = hardCapSentinelURL
-        let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        // Atomic temp+rename
-        let tmp = url.appendingPathExtension("tmp")
         do {
-            try data.write(to: tmp, options: .atomic)
-            _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        } catch {
-            try? data.write(to: url, options: .atomic)
-            try? FileManager.default.removeItem(at: tmp)
+            if next != document {
+                try store.save(next)
+                document = next
+            }
+        } catch { errorMessage = BudgetError.save.rawValue; return }
+
+        if budgets.contains(where: \.hardCap) {
+            do { try hook?.update(until: blockUntil) }
+            catch { errorMessage = "Could not update the spending cap. Check the profile directory." }
+        }
+        for event in events {
+            notify(event)
+            if let ref = reference(for: event) {
+                Task { await deliver(event, ref: ref) }
+            }
         }
     }
 
-    /// Clears the hard-cap sentinel (e.g. when user dismisses a breach).
-    static func clearHardCapSentinel() {
-        try? FileManager.default.removeItem(at: hardCapSentinelURL)
+    private func rollingExpiry(_ b: Budget, cost: Double, now: Date) -> Date {
+        var remaining = cost
+        let start = now.addingTimeInterval(-18000)
+        for e in recent.sorted(by: { $0.timestamp < $1.timestamp }) where e.timestamp >= start && b.matches(e) {
+            remaining -= e.cost
+            if remaining < b.amountUSD { return e.timestamp.addingTimeInterval(18000) }
+        }
+        return now
+    }
+
+    private static func anomalyEvent(_ result: AnomalyDetector.Decision, document: inout BudgetDocument,
+                                     now: Date, calendar: Calendar) -> BudgetEvent? {
+        let today = calendar.startOfDay(for: now)
+        guard result.isAnomaly, document.anomalyDay != today else { return nil }
+        document.anomalyDay = today
+        return .init(budgetId: nil, percent: result.todayCost / result.baseline.mean, kind: .anomaly,
+                     timestamp: now, note: result.reason)
+    }
+
+    func save(_ budget: Budget, webhook: WebhookChange = .keep, now: Date = Date()) throws {
+        var b = budget
+        b.label = b.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !b.label.isEmpty, b.amountUSD.isFinite, b.amountUSD > 0,
+              !b.hardCap || (b.project == nil && b.model == nil) else { throw BudgetError.invalid }
+        var next = document
+        let old = budgets.first { $0.id == b.id }
+        b.webhookKeychainRef = old?.webhookKeychainRef
+        if let i = budgets.firstIndex(where: { $0.id == b.id }) { next.budgets[i] = b }
+        else { next.budgets.append(b) }
+        if old?.amountUSD != b.amountUSD || old?.window != b.window || old?.project != b.project || old?.model != b.model {
+            next.checkpoints[b.id.uuidString] = nil
+        }
+        try commit(next, target: b.id, change: webhook)
+        recalculate(now: now, calendar: .current)
+    }
+
+    func remove(_ id: UUID) throws {
+        var next = document
+        next.budgets.removeAll { $0.id == id }
+        next.checkpoints[id.uuidString] = nil
+        next.events.removeAll { $0.budgetId == id }
+        try commit(next, target: id, change: .remove)
+        recalculate(now: Date(), calendar: .current)
+    }
+
+    func setAnomalyWebhook(_ change: WebhookChange) throws {
+        try commit(document, target: nil, change: change)
+    }
+
+    // Rotate secrets by reference. Never overwrite the old URL before both
+    // settings and the local document have been saved successfully.
+    private func commit(_ value: BudgetDocument, target: UUID?, change: WebhookChange) throws {
+        guard let store, let hook else { throw BudgetError.unreadable }
+        var next = value
+        let wasEnabled = budgets.contains(where: \.hardCap)
+        let enabled = next.budgets.contains(where: \.hardCap)
+        var created: String?
+        var hookChanged = false
+        do {
+            if case .replace(let url) = change {
+                guard WebhookSender.endpoint(url) != nil else { throw BudgetError.endpoint }
+                let ref = "wattmeter-\(UUID())"
+                do { try secrets.save(url, ref: ref) } catch { throw BudgetError.keychain }
+                created = ref
+            }
+            switch change {
+            case .keep: break
+            case .remove, .replace:
+                if let target {
+                    if let index = next.budgets.firstIndex(where: { $0.id == target }) {
+                        next.budgets[index].webhookKeychainRef = created
+                    }
+                } else {
+                    next.anomalyWebhookRef = created
+                }
+                let refs = next.references
+                next.deliveries = next.deliveries.filter { refs.contains($0.value.ref) }
+            }
+            if enabled != wasEnabled {
+                try hook.configure(enabled: enabled)
+                hookChanged = true
+            }
+            try store.save(next)
+        } catch {
+            if let created { _ = secrets.delete(ref: created) }
+            if hookChanged { try? hook.configure(enabled: wasEnabled) }
+            throw error
+        }
+        let removed = document.references.subtracting(next.references)
+        document = next
+        errorMessage = nil
+        for ref in removed where !secrets.delete(ref: ref) {
+            errorMessage = "Webhook disconnected. Could not remove its previous Keychain entry."
+        }
+        if wasEnabled && !enabled { try? hook.update(until: nil) }
+    }
+
+    func reference(for event: BudgetEvent) -> String? {
+        if event.kind == .anomaly { return document.anomalyWebhookRef }
+        guard event.kind == .exceeded else { return nil }
+        return budgets.first { $0.id == event.budgetId }?.webhookKeychainRef
+    }
+
+    func deliver(_ event: BudgetEvent, ref: String) async {
+        let key = event.id.uuidString
+        guard reference(for: event) == ref, let record = document.deliveries[key],
+              record.ref == ref, record.status != .delivered, sending.insert(event.id).inserted else { return }
+        defer { sending.remove(event.id) }
+        let status: BudgetDocument.Delivery.Status
+        do {
+            guard let url = secrets.load(ref: ref) else { throw BudgetError.keychain }
+            _ = try await sender.send(record.payload, to: url)
+            status = .delivered
+        } catch { status = .failed }
+        guard document.deliveries[key]?.ref == ref else { return }
+        document.deliveries[key]?.status = status
+        do { try store?.save(document) }
+        catch { errorMessage = BudgetError.save.rawValue }
+    }
+
+    func testWebhook(url: String, ref: String?) async throws -> Int {
+        let target = url.isEmpty ? ref.flatMap { secrets.load(ref: $0) } : url
+        guard let target else { throw BudgetError.keychain }
+        return try await sender.send(.init(text: "Wattmeter test message"), to: target)
     }
 }

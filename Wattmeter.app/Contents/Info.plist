@@ -48,7 +48,7 @@
 	<key>SUAllowsAutomaticUpdates</key>
 	<true/>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/emreisik95/wattmeter/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>

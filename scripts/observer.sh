@@ -22,23 +22,21 @@ ok "swift build green"
 
 # 2. Compile + run logic tests
 echo "== logic tests =="
-if [[ -f /tmp/cu_tests/test_logic.swift ]]; then
-    swiftc -O -o /tmp/cu_tests/test_logic /tmp/cu_tests/test_logic.swift 2>&1 | tail -3
-    /tmp/cu_tests/test_logic >/dev/null || fail "logic tests"
-    ok "60 logic assertions pass"
-else
-    warn "no test_logic.swift — skipping"
-fi
+swift test 2>&1 | tail -10
+ok "Swift package tests passed"
 
 # 3. Bundle integrity (verify, don't rebuild — preserves signature)
 echo "== bundle =="
 [[ -f Wattmeter.app/Contents/MacOS/Wattmeter ]] || fail "bundle binary missing — run ./build.sh"
 [[ -f Wattmeter.app/Contents/Info.plist ]] || fail "Info.plist missing"
+[[ -f Wattmeter.app/Contents/Resources/log_tool.sh ]] || fail "tool hook missing"
 [[ -f Wattmeter.app/Contents/Resources/AppIcon.icns ]] || fail "icon missing"
+cmp pricing.json Sources/Wattmeter/Resources/pricing.json || fail "pricing feed differs from bundled seed"
+cmp pricing.json Wattmeter.app/Contents/Resources/pricing.json || fail "stale app pricing"
 ok "bundle structure"
 
 # 4. Codesign verify (if signed)
-if codesign -dv Wattmeter.app 2>&1 | grep -q "TeamIdentifier=235UP83FJ4"; then
+if codesign -dv Wattmeter.app >/dev/null 2>&1; then
     codesign --verify --strict --deep Wattmeter.app 2>&1 | tail -3
     ok "codesign valid"
 else
@@ -64,6 +62,10 @@ required_source=(
     "Forecasting"
     "LimitsConfig"
     "NotificationManager"
+    "BudgetsView"
+    "AnomalyCard"
+    "BudgetHook"
+    "WebhookSender"
     "TrayDisplay"
     "PercentStyle"
     "OnboardingOverlay"

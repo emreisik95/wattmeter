@@ -7,17 +7,8 @@ struct PricingDocument: Codable, Equatable {
     let updated: String?
     let models: [String: PricingDocumentRow]
 
-    struct PricingDocumentRow: Codable, Equatable, Hashable {
-        let inputPerMTok: Double
-        let outputPerMTok: Double
-    }
-
-    /// Flat conversion: `[PriceRow]` ready for `PricingTable.shared.setTable`.
-    var rows: [PriceRow] {
-        models.map { PriceRow(model: $0.key,
-                              inputPerMTok: $0.value.inputPerMTok,
-                              outputPerMTok: $0.value.outputPerMTok) }
-    }
+    typealias PricingDocumentRow = ModelPricing
+    var rows: [String: ModelPricing] { models }
 
     /// Diff against another document. Returns one `PricingChange` per model
     /// whose input OR output price differs in `other`. Newly-added or removed
@@ -64,7 +55,8 @@ enum PricingLoader {
     /// matching `Pricing.opus/sonnet/haiku` constants if the resource is
     /// missing (e.g. when running `swift test` outside the app bundle).
     static func loadBundledSeed() -> PricingDocument {
-        if let url = Bundle.main.url(forResource: "pricing", withExtension: "json"),
+        let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
+        if let url = bundle.url(forResource: "pricing", withExtension: "json"),
            let data = try? Data(contentsOf: url),
            let doc = try? JSONDecoder().decode(PricingDocument.self, from: data) {
             return doc
@@ -77,9 +69,9 @@ enum PricingLoader {
         updated: nil,
         models: [
             "claude-fable-5":    .init(inputPerMTok: 10.0, outputPerMTok: 50.0),
-            "claude-opus-4-7":   .init(inputPerMTok: 15.0, outputPerMTok: 75.0),
+            "claude-opus-4-7":   .init(inputPerMTok: 5.0, outputPerMTok: 25.0),
             "claude-sonnet-4-6": .init(inputPerMTok: 3.0,  outputPerMTok: 15.0),
-            "claude-haiku-4-5":  .init(inputPerMTok: 0.80, outputPerMTok: 4.0)
+            "claude-haiku-4-5":  .init(inputPerMTok: 1.0, outputPerMTok: 5.0)
         ]
     )
 }
@@ -132,6 +124,12 @@ final class PricingMonitorEngine: ObservableObject {
     func refresh() async -> [PricingChange] {
         do {
             let remote = try await fetcher.fetchRemote()
+            guard remote.version >= current.version, !remote.models.isEmpty,
+                  remote.models.values.allSatisfy({ price in
+                      guard price.inputPerMTok > 0, price.outputPerMTok > 0, price.cacheReadPerMTok >= 0 else { return false }
+                      guard let tier = price.longContext else { return true }
+                      return tier.above > 0 && tier.input > 0 && tier.output > 0 && tier.cached >= 0
+                  }) else { throw URLError(.cannotParseResponse) }
             let diffs = current.diff(against: remote)
             if !diffs.isEmpty {
                 changes.append(contentsOf: diffs)

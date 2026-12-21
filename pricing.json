@@ -1,23 +1,157 @@
 {
-  "_comment": "Mirror of bundled Resources/pricing.json. Served via GitHub raw at https://raw.githubusercontent.com/emreisik95/wattmeter/main/pricing.json. Edit this and re-tag to broadcast a pricing change.",
-  "version": 2,
-  "updated": "2026-06-10",
+  "version": 3,
+  "updated": "2026-12-21",
   "models": {
+    "claude-fable-5-2": {
+      "inputPerMTok": 8,
+      "outputPerMTok": 40,
+      "cachedInput": 0.2
+    },
+    "claude-fable-5-1": {
+      "inputPerMTok": 10,
+      "outputPerMTok": 50,
+      "cachedInput": 0.25
+    },
     "claude-fable-5": {
-      "inputPerMTok": 10.0,
-      "outputPerMTok": 50.0
+      "inputPerMTok": 10,
+      "outputPerMTok": 50,
+      "cachedInput": 1
+    },
+    "claude-opus-5-5": {
+      "inputPerMTok": 4,
+      "outputPerMTok": 20,
+      "cachedInput": 0.2
+    },
+    "claude-opus-5": {
+      "inputPerMTok": 5,
+      "outputPerMTok": 25,
+      "cachedInput": 0.5
+    },
+    "claude-opus-4-8": {
+      "inputPerMTok": 5,
+      "outputPerMTok": 25,
+      "cachedInput": 0.5
     },
     "claude-opus-4-7": {
-      "inputPerMTok": 15.0,
-      "outputPerMTok": 75.0
+      "inputPerMTok": 5,
+      "outputPerMTok": 25,
+      "cachedInput": 0.5
+    },
+    "claude-opus-4-6": {
+      "inputPerMTok": 5,
+      "outputPerMTok": 25,
+      "cachedInput": 0.5
+    },
+    "claude-opus-4-5": {
+      "inputPerMTok": 5,
+      "outputPerMTok": 25,
+      "cachedInput": 0.5
+    },
+    "claude-opus-4-1": {
+      "inputPerMTok": 15,
+      "outputPerMTok": 75,
+      "cachedInput": 1.5
+    },
+    "claude-opus-4": {
+      "inputPerMTok": 15,
+      "outputPerMTok": 75,
+      "cachedInput": 1.5
+    },
+    "claude-sonnet-5-5": {
+      "inputPerMTok": 2,
+      "outputPerMTok": 10,
+      "cachedInput": 0.1
+    },
+    "claude-sonnet-5": {
+      "inputPerMTok": 2,
+      "outputPerMTok": 10,
+      "cachedInput": 0.2
     },
     "claude-sonnet-4-6": {
-      "inputPerMTok": 3.0,
-      "outputPerMTok": 15.0
+      "inputPerMTok": 3,
+      "outputPerMTok": 15,
+      "cachedInput": 0.3
+    },
+    "claude-sonnet-4-5": {
+      "inputPerMTok": 3,
+      "outputPerMTok": 15,
+      "cachedInput": 0.3
+    },
+    "claude-sonnet-4": {
+      "inputPerMTok": 3,
+      "outputPerMTok": 15,
+      "cachedInput": 0.3
+    },
+    "claude-haiku-5-5": {
+      "inputPerMTok": 0.1,
+      "outputPerMTok": 0.5,
+      "cachedInput": 0.01,
+      "longContext": {
+        "above": 100000,
+        "input": 0.5,
+        "output": 2.5,
+        "cached": 0.05
+      }
     },
     "claude-haiku-4-5": {
-      "inputPerMTok": 0.80,
-      "outputPerMTok": 4.0
+      "inputPerMTok": 1,
+      "outputPerMTok": 5,
+      "cachedInput": 0.1
+    },
+    "gpt-6.3-astra": {
+      "inputPerMTok": 8,
+      "outputPerMTok": 40,
+      "cachedInput": 0.4,
+      "longContext": {
+        "above": 272000,
+        "input": 16,
+        "output": 60.0,
+        "cached": 0.8
+      }
+    },
+    "gpt-6.2-astra": {
+      "inputPerMTok": 8,
+      "outputPerMTok": 40,
+      "cachedInput": 0.4,
+      "longContext": {
+        "above": 272000,
+        "input": 16,
+        "output": 60.0,
+        "cached": 0.8
+      }
+    },
+    "gpt-6.2-sol": {
+      "inputPerMTok": 2,
+      "outputPerMTok": 10,
+      "cachedInput": 0.1,
+      "longContext": {
+        "above": 272000,
+        "input": 4,
+        "output": 15.0,
+        "cached": 0.2
+      }
+    },
+    "gpt-6.1-terra": {
+      "inputPerMTok": 1,
+      "outputPerMTok": 5,
+      "cachedInput": 0.05,
+      "longContext": {
+        "above": 272000,
+        "input": 2,
+        "output": 7.5,
+        "cached": 0.1
+      }
+    },
+    "gpt-6-luna": {
+      "inputPerMTok": 0.1,
+      "outputPerMTok": 0.5,
+      "cachedInput": 0.01,
+      "longContext": {
+        "above": 272000,
+        "input": 0.2,
+        "output": 0.75,
+        "cached": 0.02
+      }
     }
   }
 }

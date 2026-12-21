@@ -47,10 +47,10 @@ enum Forecasting {
         let now = Date()
         let start = now.addingTimeInterval(-lookbackSeconds)
         var sum = 0.0
-        for e in entries where e.timestamp >= start {
+        for e in entries where e.timestamp >= start && e.timestamp <= now {
             sum += e.cost
         }
-        return sum / max(60, lookbackSeconds / 3600.0 * 3600.0) // cost per second
+        return sum / max(1, lookbackSeconds) // cost per second
     }
 
     /// Forecast for a limit window given current percent + window length.
@@ -62,16 +62,11 @@ enum Forecasting {
         }
         let secsRemaining = resetsAt.timeIntervalSince(now)
         let costPerHour = burnPerSec * 3600
-        // Project additional fraction using ceiling if known, else linear by time
+        // Without a ceiling, there is no basis for a percentage forecast.
         var projected = currentPct / 100
         if ceiling > 0 {
             let addCost = burnPerSec * secsRemaining
             projected += addCost / ceiling
-        } else {
-            // No ceiling info — estimate using percent-per-hour from very recent change is hard;
-            // fall back to assume linear growth proportional to remaining time
-            let remainingFraction = 1.0 - projected
-            projected += remainingFraction * 0.25 // conservative bump
         }
         let projectedClamped = min(2.0, max(0, projected))
 
@@ -80,7 +75,7 @@ enum Forecasting {
             let costToFull = ceiling * (1.0 - currentPct / 100)
             if costToFull > 0 {
                 let secsToFull = costToFull / burnPerSec
-                if secsToFull < secsRemaining * 3 {
+                if secsToFull <= secsRemaining {
                     hitFull = now.addingTimeInterval(secsToFull)
                 }
             }

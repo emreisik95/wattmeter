@@ -111,8 +111,9 @@ struct SessionReplayView: View {
     private func load() async {
         loading = true
         defer { loading = false }
+        let directory = ProfileManager.shared.activeClaudeDir
         let result = await Task.detached(priority: .userInitiated) { () -> (URL?, [ReplayTurn], String?) in
-            return Self.findAndParse(sessionId: sessionId, entries: entries)
+            return Self.findAndParse(sessionId: sessionId, entries: entries, directory: directory)
         }.value
         self.jsonlPath = result.0
         self.messages = result.1
@@ -121,12 +122,11 @@ struct SessionReplayView: View {
 
     /// Locate the JSONL file under `~/.claude/projects` whose basename matches
     /// the sessionId, then stream-parse it into ReplayTurn rows.
-    nonisolated static func findAndParse(sessionId: String, entries: [UsageEntry]) -> (URL?, [ReplayTurn], String?) {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let projectsDir = home.appendingPathComponent(".claude/projects")
+    nonisolated static func findAndParse(sessionId: String, entries: [UsageEntry], directory: URL = Parser.defaultClaudeDir) -> (URL?, [ReplayTurn], String?) {
+        let projectsDir = directory.appendingPathComponent("projects")
         let fm = FileManager.default
         guard fm.fileExists(atPath: projectsDir.path) else {
-            return (nil, [], "~/.claude/projects not found.")
+            return (nil, [], "This profile has no projects folder.")
         }
         // Walk the tree, find <sessionId>.jsonl
         var match: URL?
@@ -139,12 +139,8 @@ struct SessionReplayView: View {
             }
         }
         guard let jsonl = match else {
-            return (nil, [], "Could not locate \(sessionId).jsonl in ~/.claude/projects.")
+            return (nil, [], "Could not locate \(sessionId).jsonl in this profile.")
         }
-        guard let data = try? Data(contentsOf: jsonl) else {
-            return (jsonl, [], "Failed to read transcript file.")
-        }
-
         // Build cost index keyed by message id (matches Parser.swift's `key = "<msgId>|<reqId>"`).
         var costByMsgId: [String: Double] = [:]
         for e in entries {
@@ -163,38 +159,42 @@ struct SessionReplayView: View {
         var turns: [ReplayTurn] = []
         turns.reserveCapacity(128)
 
-        for chunk in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-            guard let line = try? decoder.decode(ReplayLine.self, from: Data(chunk)) else { continue }
-            let role: ReplayTurn.Role
-            switch line.type {
-            case "user":      role = .user
-            case "assistant": role = .assistant
-            case "system":    role = .system
-            default: continue
+        do {
+            try JSONLines.read(jsonl) { chunk in
+                guard let line = try? decoder.decode(ReplayLine.self, from: chunk) else { return }
+                let role: ReplayTurn.Role
+                switch line.type {
+                case "user":      role = .user
+                case "assistant": role = .assistant
+                case "system":    role = .system
+                default: return
+                }
+
+                // Pull a previewable string from message.content. Content can be
+                // a string, an array of blocks, or absent.
+                let text = Self.extractText(from: line.message?.content) ?? ""
+                let ts = line.timestamp.flatMap { iso.date(from: $0) ?? iso2.date(from: $0) }
+                let cost: Double? = {
+                    if let mid = line.message?.id { return costByMsgId.removeValue(forKey: mid) }
+                    return nil
+                }()
+                let model = line.message?.model
+                let tokensIn = line.message?.usage?.input_tokens
+                let tokensOut = line.message?.usage?.output_tokens
+
+                turns.append(ReplayTurn(
+                    id: UUID(),
+                    role: role,
+                    timestamp: ts,
+                    text: String(text.prefix(4000)),
+                    cost: cost,
+                    model: model,
+                    inputTokens: tokensIn,
+                    outputTokens: tokensOut
+                ))
             }
-
-            // Pull a previewable string from message.content. Content can be
-            // a string, an array of blocks, or absent.
-            let text = Self.extractText(from: line.message?.content) ?? ""
-            let ts = line.timestamp.flatMap { iso.date(from: $0) ?? iso2.date(from: $0) }
-            let cost: Double? = {
-                if let mid = line.message?.id { return costByMsgId[mid] }
-                return nil
-            }()
-            let model = line.message?.model
-            let tokensIn = line.message?.usage?.input_tokens
-            let tokensOut = line.message?.usage?.output_tokens
-
-            turns.append(ReplayTurn(
-                id: UUID(),
-                role: role,
-                timestamp: ts,
-                text: text,
-                cost: cost,
-                model: model,
-                inputTokens: tokensIn,
-                outputTokens: tokensOut
-            ))
+        } catch {
+            return (jsonl, [], "Failed to read transcript file.")
         }
         return (jsonl, turns, nil)
     }
